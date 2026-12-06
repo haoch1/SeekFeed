@@ -38,7 +38,16 @@
         chartInspectors.forEach((dismiss, box) => { if (!target || !box.contains(target)) dismiss(); });
     }
     document.addEventListener('pointerdown', event => dismissCharts(event.target));
-    document.addEventListener('keydown', event => { if (event.key === 'Escape') dismissCharts(); });
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        dismissCharts();
+        if (active) {
+            event.preventDefault();
+            const trigger = active.button;
+            close();
+            trigger.focus({ preventScroll: true });
+        }
+    });
     window.addEventListener('scroll', () => dismissCharts(), { passive: true });
     window.addEventListener('resize', () => dismissCharts());
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -138,20 +147,42 @@
             const label = select.multiple ? (chosen.length === 0 ? select.options[0].textContent : chosen.length === 1 ? chosen[0].textContent : `已选 ${chosen.length} 个分类`) : select.selectedOptions[0]?.textContent || '请选择';
             if (button.firstElementChild.textContent !== label) button.firstElementChild.textContent = label;
             button.dataset.selected = String(select.multiple && chosen.length > 0);
+            button.dataset.filtered = String(!select.multiple && select.classList.contains('filter-select') && select.options[0]?.value === '' && Boolean(select.value));
             button.title = select.multiple && chosen.length ? chosen.map(option => option.textContent).join('、') : '';
             if (state.menu) [...state.menu.querySelectorAll('[role="option"]')].forEach((row, index) => {
-                const selected = select.options[index].value ? select.options[index].selected : !chosen.length;
+                const option = select.options[index];
+                if (!option) return;
+                const selected = select.multiple ? (option.value ? option.selected : !chosen.length) : option.selected;
                 row.setAttribute('aria-selected', String(selected));
+                row.setAttribute('aria-disabled', String(option.disabled));
                 if (select.multiple) row.firstElementChild.innerHTML = selected ? icon('check') : '';
+                else {
+                    const check = row.querySelector('svg');
+                    if (selected && !check) row.insertAdjacentHTML('beforeend', icon('check'));
+                    else if (!selected && check) check.remove();
+                }
             });
             button.disabled = select.disabled;
             button.hidden = select.style.display === 'none' || select.hidden;
         };
         state.refresh = refresh;
         selects.set(select, state);
+        const findEnabled = (start, step) => {
+            const options = [...select.options];
+            if (!options.length) return -1;
+            for (let i = 0; i < options.length; i++) {
+                const idx = (start + i * step + options.length) % options.length;
+                if (!options[idx].disabled) return idx;
+            }
+            return -1;
+        };
         const highlight = index => {
+            if (!state.menu) return;
             const options = [...state.menu.querySelectorAll('[role="option"]')];
-            state.index = (index + options.length) % options.length;
+            if (!options.length) return;
+            const target = (index + options.length) % options.length;
+            if (select.options[target]?.disabled) return;
+            state.index = target;
             options.forEach((option, i) => option.classList.toggle('highlighted', i === state.index));
             const current = options[state.index];
             button.setAttribute('aria-activedescendant', current.id);
@@ -160,7 +191,7 @@
             else if (bottom > state.menu.scrollTop + state.menu.clientHeight) state.menu.scrollTop = bottom - state.menu.clientHeight + 4;
         };
         const choose = index => {
-            if (select.options[index].disabled) return;
+            if (select.options[index]?.disabled) return;
             if (select.multiple) {
                 if (!select.options[index].value) [...select.options].forEach(option => { option.selected = false; });
                 else { select.options[0].selected = false; select.options[index].selected = !select.options[index].selected; }
@@ -186,10 +217,12 @@
                 row.setAttribute('aria-selected', String(option.selected));
                 row.setAttribute('aria-disabled', String(option.disabled));
                 row.innerHTML = select.multiple ? '<span class="select-check" aria-hidden="true"></span><span></span>' : `<span></span>${option.selected ? icon('check') : ''}`;
-                (select.multiple ? row.lastElementChild : row.firstElementChild).textContent = option.textContent;
+                const textNode = select.multiple ? row.lastElementChild : row.firstElementChild;
+                textNode.textContent = option.textContent;
+                if (option.textContent.length > 14) row.title = option.textContent;
                 row.addEventListener('pointerdown', e => e.preventDefault());
                 row.addEventListener('click', () => choose(i));
-                row.addEventListener('pointermove', () => highlight(i));
+                row.addEventListener('pointermove', () => { if (!option.disabled) highlight(i); });
                 menu.append(row);
             });
             if (select.multiple) {
@@ -208,17 +241,20 @@
                 if (rect.bottom < 0 || rect.top > innerHeight) return close();
                 const height = Math.min(menu.scrollHeight, 260);
                 const viewportWidth = document.documentElement.clientWidth;
-                const width = Math.min(viewportWidth - 16, Math.max(rect.width, select.multiple ? 210 : 140));
+                const width = Math.min(viewportWidth - 16, Math.max(rect.width, select.multiple ? 210 : 148));
                 const below = innerHeight - rect.bottom - 12;
+                const placeBelow = below >= height || below >= rect.top;
+                menu.dataset.placement = placeBelow ? 'bottom' : 'top';
                 menu.style.width = `${width}px`;
                 menu.style.left = `${Math.max(8, Math.min(rect.left, viewportWidth - width - 8))}px`;
                 menu.style.maxHeight = `${Math.max(80, Math.min(260, Math.max(below, rect.top - 12)))}px`;
-                menu.style.top = `${below >= height || below >= rect.top ? rect.bottom + 5 : Math.max(8, rect.top - Math.min(height, rect.top - 12) - 5)}px`;
+                menu.style.top = `${placeBelow ? rect.bottom + 5 : Math.max(8, rect.top - Math.min(height, rect.top - 12) - 5)}px`;
             };
             active = state; state.place(); refresh();
             if (active !== state) return;
             button.setAttribute('aria-expanded', 'true');
-            highlight(Math.max(0, select.selectedIndex));
+            const initial = select.selectedIndex >= 0 && !select.options[select.selectedIndex]?.disabled ? select.selectedIndex : findEnabled(0, 1);
+            if (initial >= 0) highlight(initial);
         };
         button.addEventListener('click', () => active === state ? close() : open());
         let typed = '', timer;
@@ -229,11 +265,12 @@
                 e.preventDefault();
                 if (active !== state) return open();
                 if (e.key === 'Enter' || e.key === ' ') return choose(state.index);
-                highlight(e.key === 'Home' ? 0 : e.key === 'End' ? select.options.length - 1 : state.index + (e.key === 'ArrowUp' ? -1 : 1));
+                const next = e.key === 'Home' ? findEnabled(0, 1) : e.key === 'End' ? findEnabled(select.options.length - 1, -1) : findEnabled(state.index + (e.key === 'ArrowUp' ? -1 : 1), e.key === 'ArrowUp' ? -1 : 1);
+                if (next >= 0) highlight(next);
             } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
                 if (active !== state) open();
                 clearTimeout(timer); typed += e.key.toLocaleLowerCase();
-                const found = [...select.options].findIndex(o => o.textContent.toLocaleLowerCase().startsWith(typed));
+                const found = [...select.options].findIndex(o => !o.disabled && o.textContent.toLocaleLowerCase().startsWith(typed));
                 if (found >= 0) highlight(found);
                 timer = setTimeout(() => { typed = ''; }, 700);
             }
@@ -266,18 +303,14 @@
         button.append(content, progress);
         const leadingIcon = content.querySelector('svg');
         const refreshIcon = leadingIcon?.dataset.icon === 'sync';
-        // Same full, eased turn as the panel refresh controls, even for cached responses.
-        // Data can render immediately; only repeated button activation waits for the turn.
-        const turn = refreshIcon && !reducedMotion.matches ? leadingIcon.animate([
-            { transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' },
-        ], { duration: 1000, easing: 'cubic-bezier(.38,.08,.24,1)' }) : null;
-        if (turn) turn.id = 'refresh-turn';
-        const cancelTurn = () => turn?.cancel();
-        reducedMotion.addEventListener('change', cancelTurn, { once: true });
+        // Smooth continuous CSS spin during network fetch with a minimum ~480ms turn,
+        // finishing cleanly on a 600ms full-rotation boundary so the icon never snaps.
+        const spinStarted = refreshIcon ? performance.now() : 0;
+        if (refreshIcon && !reducedMotion.matches) button.classList.add('is-spinning');
         if (leadingIcon) {
             const bounds = button.getBoundingClientRect();
             const iconBounds = leadingIcon.getBoundingClientRect();
-            const scale = bounds.width / button.offsetWidth;
+            const scale = button.offsetWidth ? bounds.width / button.offsetWidth : 1;
             progress.style.left = `${(iconBounds.left - bounds.left) / scale - button.clientLeft}px`;
             progress.style.width = getComputedStyle(leadingIcon).width;
             progress.dataset.kind = 'icon';
@@ -299,8 +332,13 @@
         let completion;
         return () => completion ||= (async () => {
             clearTimeout(delay);
-            if (turn) await turn.finished.catch(() => {});
-            reducedMotion.removeEventListener('change', cancelTurn);
+            if (refreshIcon && !reducedMotion.matches) {
+                const elapsed = performance.now() - spinStarted;
+                const cycle = 600, minSpin = 480;
+                const target = Math.max(cycle, Math.ceil(Math.max(elapsed, minSpin) / cycle) * cycle);
+                const remaining = target - elapsed;
+                if (remaining > 16) await new Promise(resolve => setTimeout(resolve, remaining));
+            }
             if (shownAt && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
                 // Once shown, progress must remain readable rather than flash for a single frame.
                 await new Promise(resolve => setTimeout(resolve, Math.max(0, 420 - (performance.now() - shownAt))));
@@ -311,7 +349,7 @@
             button.disabled = false;
             button.removeAttribute('aria-busy');
             if (original.label === null) button.removeAttribute('aria-label'); else button.setAttribute('aria-label', original.label);
-            button.classList.remove('is-pending', 'is-progress-visible');
+            button.classList.remove('is-pending', 'is-progress-visible', 'is-spinning');
             button.style.width = original.width;
             button.style.height = original.height;
             button.style.position = original.position;

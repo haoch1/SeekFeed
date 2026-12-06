@@ -40,24 +40,27 @@ body.is-overlay-open { position: fixed; top: var(--overlay-scroll-top); left: 0;
     .select-option { min-height: 44px; padding: 10px 12px; }
     .select-menu { max-width: calc(100vw - 16px); }
     .select-menu-actions .btn { min-height: 40px; }
-    .feed-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; gap: 8px; padding: 12px; }
+    .feed-panel-heading { padding: 10px 14px; }
+    .feed-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; gap: 8px; padding: 12px 14px; }
     .feed-toolbar .search-box { grid-column: 1 / -1; height: 46px; min-width: 0; }
     .feed-toolbar .search-input { min-height: 42px; height: 42px; }
     .feed-toolbar > .select-trigger, .feed-toolbar > [data-auth-only] { width: 100%; min-width: 0; max-width: none; }
     .feed-toolbar > [data-auth-only] .select-trigger { width: 100%; max-width: none; min-width: 0; }
     .feed-toolbar > .icon-btn { display: inline-flex; }
-    .feed-toolbar #filterToggleBtn { grid-column: 1 / 3; }
+    html[data-auth="session"] .feed-toolbar #refreshBtn { grid-column: 3; grid-row: 2; }
+    html[data-auth="session"] .feed-toolbar #filterToggleBtn { grid-column: 1 / -1; }
     html:not([data-auth="session"]) .feed-toolbar #filterToggleBtn { grid-column: auto; }
     .feed-toolbar .search-clear { width: 36px; height: 40px; flex-shrink: 0; }
-    .feed-pagination-compact { grid-column: 1 / -1; display: flex; justify-content: space-between; padding-top: 8px; }
+    .feed-pagination-compact { grid-column: 1 / -1; display: flex; justify-content: space-between; padding-top: 8px; padding-left: 0; border-left: 0; border-top: 1px solid var(--border-light); }
     .feed-pagination-compact .pagination-position { flex: 1; font-size: var(--text-xs); }
     .pagination-btn, .page-number { width: 44px; min-width: 44px; height: 44px; font-size: var(--text-sm); }
     .pagination-controls, .page-numbers { gap: 4px; }
     .pagination-info { font-size: var(--text-xs); }
-    .filter-panel-inner { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px; gap: 8px; }
+    .filter-panel-inner { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px 14px; gap: 8px; }
     .filter-panel-inner > * { width: 100%; min-width: 0; }
+    #filterSubscriptionTrigger { min-width: 0; max-width: none; width: 100%; }
     .filter-panel-inner > .btn { justify-self: start; width: auto; }
-    .post-card { height: auto; min-height: 116px; padding: 16px 12px; gap: 8px; align-items: flex-start; }
+    .post-card { height: auto; min-height: 116px; padding: 15px 14px; gap: 8px; align-items: flex-start; }
     .post-header { height: auto; min-height: 0; margin-bottom: 7px; }
     .post-title { line-height: 1.5; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
     .post-memo { margin-bottom: 8px; line-height: 1.6; }
@@ -67,19 +70,20 @@ body.is-overlay-open { position: fixed; top: var(--overlay-scroll-top); left: 0;
     .post-actions { width: auto; }
     .delivery-status { font-size: var(--text-chart); }
     .metric { padding-inline: 12px; }
-    .metric strong { font-size: var(--text-lg); }
+    .metric strong { font-size: clamp(1.0625rem, 4.5vw, var(--text-lg)); }
     html:not([data-auth="session"]) .metric-strip { padding: 16px; }
     html:not([data-auth="session"]) .metric-strip .metric { display: flex; gap: 14px; padding: 0; }
     html:not([data-auth="session"]) .metric-strip .metric > svg { display: block; }
     html:not([data-auth="session"]) .metric-strip .metric > div { display: flex; width: 100%; align-items: center; justify-content: space-between; }
     html:not([data-auth="session"]) .metric-strip .metric span { margin: 0; }
-    .subscriptions-panel-heading { flex-wrap: nowrap; gap: 10px; }
+    .sub-form { padding: 18px 16px; }
+    .subscriptions-panel-heading { flex-wrap: nowrap; gap: 10px; padding: 14px 16px; }
     .subscriptions-panel-heading .search-box { flex: 1; }
     .subscriptions-list { max-height: min(560px, 65dvh); }
-    .subscriptions-list .subscription-item { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .subscriptions-list .subscription-item { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 14px 16px; }
     .subscription-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; gap: 8px; }
     .subscription-controls .btn { min-width: 0; min-height: 44px; padding-inline: 8px; }
-    .settings-section { padding: 18px 16px; }
+    .settings-section, #rssPage .page-body { padding: 18px 16px; }
     .form-actions { gap: 8px; }
     .form-actions > .btn { padding-inline: 10px; }
     .settings-content { gap: 16px; }

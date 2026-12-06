@@ -32,7 +32,7 @@
 .chart-range-btn.active {
   background: var(--primary);
   border-color: var(--primary);
-  color: #fff;
+  color: var(--ink-cta-text, #fff);
 }
 
 /* 图表区域 */
@@ -86,6 +86,7 @@
   font-size: 9px;
   fill: var(--text-muted);
   text-anchor: end;
+  font-variant-numeric: tabular-nums;
 }
 
 /* X 轴标签 */
@@ -102,6 +103,7 @@
   line-height: 1;
   text-align: center;
   flex: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 曲线路径 */
@@ -154,13 +156,16 @@
   position: absolute;
   background: var(--bg-elevated, #fff);
   border: 1px solid var(--border-color);
-  border-radius: 8px;
+  border-radius: var(--radius-md, 10px);
   padding: 6px 10px;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
   pointer-events: none;
   white-space: nowrap;
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-popover, var(--shadow));
   opacity: 0;
   transition: opacity 0.15s;
   z-index: 10;
@@ -219,7 +224,7 @@
 .category-bar-fill {
   height: 100%;
   border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, var(--primary), var(--primary-light, #419cff));
+  background: linear-gradient(90deg, var(--primary), var(--primary-light, #8d87ff));
   transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
@@ -227,11 +232,12 @@
   width: 32px;
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   flex-shrink: 0;
 }
 
 /* 深色主题微调 */
 [data-theme="dark"] .category-bar-fill {
-  background: linear-gradient(90deg, var(--primary), #60aeff);
+  background: linear-gradient(90deg, var(--primary), var(--primary-light, #a5a0ff));
 }

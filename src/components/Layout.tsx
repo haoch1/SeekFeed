@@ -49,7 +49,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = ({
         <link rel="apple-touch-icon" href={assetUrl('/icons/seekfeed-192.png')} />
 
         {/* Microsoft */}
-        <meta name="msapplication-TileColor" content="#0066cc" />
+        <meta name="msapplication-TileColor" content="#635bff" />
         <meta name="msapplication-TileImage" content="/icons/seekfeed-192.png" />
 
         {preloadScripts.map(src => <link rel="preload" href={src} as="script" />)}

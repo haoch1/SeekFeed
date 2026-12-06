@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import themeScript from '../../public/js/theme.js' with { type: 'text' };
 import { HomePage } from './HomePage';
@@ -30,7 +31,7 @@ describe('resolved appearance preference', () => {
         media.matches = true; events.get('system')!();
         expect(root.dataset.theme).toBe('dark');
         expect(root.style.colorScheme).toBe('only dark');
-        expect(metas.get('meta[name="theme-color"]')).toBe('#17181c');
+        expect(metas.get('meta[name="theme-color"]')).toBe('#161618');
         media.matches = false; events.get('visibilitychange')!();
         expect(root.dataset.theme).toBe('light');
     });
@@ -79,5 +80,57 @@ describe('resolved appearance preference', () => {
         expect(html).toContain('data-theme-option="system"');
         expect(html).toContain('data-theme-option="light"');
         expect(html).toContain('data-theme-option="dark"');
+        expect(html).toContain('name="msapplication-TileColor" content="#635bff"');
+        expect(html).not.toContain('#0066cc');
+        expect(html).not.toMatch(/SeekFeed\s*<[^>]*>\s*v2\b/i);
+    });
+    it('defines Indigo-Blurple Apple Minimalist design tokens, frosted popovers, and refresh spin states', () => {
+        const workspace = readFileSync(new URL('../../public/css/workspace.css', import.meta.url), 'utf8');
+        const analytics = readFileSync(new URL('../../public/css/analytics.css', import.meta.url), 'utf8');
+        const charts = readFileSync(new URL('../../public/css/charts.css', import.meta.url), 'utf8');
+        const controls = readFileSync(new URL('../../public/js/controls.js', import.meta.url), 'utf8');
+
+        // Light & dark Indigo-Blurple accents and Apple neutral surfaces
+        for (const token of [
+            '--ink-cta: #635bff;',
+            '--ink-cta-hover: #544ce6;',
+            '--ink-cta-active: #463fd4;',
+            '--primary-alpha: rgba(99, 91, 255, .10);',
+            '--ring-color: rgba(99, 91, 255, .34);',
+            '--bg-primary: #f5f5f7;',
+            '--bg-card: #ffffff;',
+            '--text-primary: #1d1d1f;',
+            '--ink-cta: #7a73ff;',
+            '--ink-cta-hover: #8d87ff;',
+            '--ink-cta-active: #635bff;',
+            '--primary-alpha: rgba(122, 115, 255, .16);',
+            '--ring-color: rgba(122, 115, 255, .38);',
+            '--bg-primary: #161618;',
+            '--bg-card: #1c1c1e;',
+            '--bg-table-head: #242426;',
+        ]) {
+            expect(workspace).toContain(token);
+        }
+        // No leftover Apple system-blue tokens
+        for (const legacy of ['#0066cc', '#0088ff', '#70b9ff', '#005bb8', '#004c9e', '#0091ff']) {
+            expect(workspace.toLowerCase()).not.toContain(legacy);
+        }
+        // Chart palette harmonized with Indigo-Blurple & Apple HIG semantic colors
+        expect(analytics).toContain('--chart-accent: var(--accent, #635bff);');
+        expect(analytics).toContain('--chart-accent: var(--accent, #7a73ff);');
+        for (const semantic of ['#30b0c7', '#34c759', '#ff9500', '#ff3b30']) {
+            expect(analytics).toContain(semantic);
+        }
+        expect(charts).not.toContain('#419cff');
+        expect(charts).not.toContain('#60aeff');
+
+        // Custom frosted rounded dropdown popovers & refresh spin micro-interactions
+        expect(workspace).toContain('--radius-md: 10px;');
+        expect(workspace).toContain('.select-option[aria-selected="true"]');
+        expect(workspace).toContain('@keyframes popover-in');
+        expect(workspace).toContain('@keyframes refresh-spin');
+        expect(workspace).toContain('.is-spinning svg[data-icon="sync"]');
+        expect(controls).toContain("button.classList.add('is-spinning')");
+        expect(controls).toContain('menu.dataset.placement');
     });
 });
