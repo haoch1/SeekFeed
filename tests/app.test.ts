@@ -26,19 +26,28 @@ describe('SeekFeed v2 End-to-End HTTP App & Security Contracts', () => {
       const initJson = (await initRes.json()) as { sessionId: string };
       expect(initJson.sessionId.length).toBeGreaterThan(20);
 
-      // 3. 种子帖子与访客隔离测试
+      // 3. 种子帖子与访客隔离测试（包含特殊字符作者，校验首屏 SSR 转义与 no-store）
       const sub = db.createKeywordSub({ keyword1: 'DMIT', enabled: 1 });
       db.createPost({
         post_id: 7001,
         title: 'DMIT 优惠发布',
         memo: '正文内容',
         category: 'trade',
-        creator: 'tester',
+        creator: '<Alice & Co>',
         push_status: 3,
         sub_id: sub.id,
         pub_date: new Date().toISOString(),
         push_date: new Date().toISOString(),
       });
+
+      const ssrPostsRes = await app.request('/posts');
+      expect(ssrPostsRes.status).toBe(200);
+      expect(ssrPostsRes.headers.get('Cache-Control')).toBe('no-store');
+      const ssrPostsHtml = await ssrPostsRes.text();
+      expect(ssrPostsHtml).toContain('data-initial-total="1"');
+      expect(ssrPostsHtml).toContain('DMIT 优惠发布');
+      expect(ssrPostsHtml).toContain('&lt;Alice &amp; Co&gt;');
+      expect(ssrPostsHtml).not.toContain('class="delivery-status"');
 
       const guestPosts = await app.request('/api/posts');
       expect(guestPosts.status).toBe(200);

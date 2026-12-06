@@ -9,7 +9,7 @@ import { SeekFeedDB } from '../src/core/db';
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'src', 'database', 'migrations');
 
 describe('SQLite Legacy Schema Compatibility & v2 Performance Indexes', () => {
-  test('migrates 001..019 DB to 020 without losing existing data or settings and uses expression indexes', async () => {
+  test('migrates 001..020 DB to 021 without losing existing data or settings and uses expression indexes', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-compat-'));
     const dbPath = path.join(tmpDir, 'legacy.db');
 
@@ -26,7 +26,7 @@ describe('SQLite Legacy Schema Compatibility & v2 Performance Indexes', () => {
 
       const legacyFiles = fs
         .readdirSync(MIGRATIONS_DIR)
-        .filter((f) => f.endsWith('.sql') && !f.startsWith('020_'))
+        .filter((f) => f.endsWith('.sql') && !f.startsWith('021_'))
         .sort();
 
       for (const file of legacyFiles) {
@@ -96,7 +96,10 @@ describe('SQLite Legacy Schema Compatibility & v2 Performance Indexes', () => {
       expect(v2.getValidSession('expired_legacy')).toBeNull();
       expect(v2.getValidSession('active_legacy')?.username).toBe('legacy_admin');
 
-      // 校验表达索引真实存在于 query plan 中
+      // 校验 020 与 021 索引均存在且查询计划命中表达索引
+      expect(
+        v2.raw.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_posts_publication_time'").get()
+      ).not.toBeNull();
       const plan = v2.raw
         .query('EXPLAIN QUERY PLAN SELECT * FROM posts ORDER BY julianday(pub_date) DESC, post_id DESC LIMIT 30')
         .all() as Array<{ detail: string }>;
