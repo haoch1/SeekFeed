@@ -14,9 +14,10 @@ SeekFeed Docker is a Bun + Hono.js + SQLite RSS monitoring and Telegram push not
 
 | Command | Purpose |
 |---------|---------|
-| `bun install` | Install dependencies (use Bun, not npm) |
+| `bun install --frozen-lockfile` | Install dependencies strictly from `bun.lock` (use Bun, not npm) |
 | `bun run dev` | Start dev server with hot reload on port 3010 |
-| `bun run build` | Build for production to `dist/` |
+| `bun run build` | Build standalone production bundle to `dist/` |
+| `bun run scripts/verify-bundle.ts` | Verify offline standalone bundle without `node_modules` |
 | `bun run start` | Run production build |
 | `bun run db:migrate` | Run database migrations (idempotent) |
 | `bun run db:reset` | Reset database (destructive) |
@@ -56,11 +57,20 @@ SeekFeed Docker is a Bun + Hono.js + SQLite RSS monitoring and Telegram push not
 - Response helpers: `createSuccessResponse(data, message?)`, `createErrorResponse(message)`
 - HTTP status codes: 200 success, 201 created, 400 bad request, 401 unauthorized, 404 not found, 500 server error
 
-### Database
-- SQLite via `bun:sqlite`
-- Use `DatabaseService` class with query caching (60s TTL)
-- Transactions for batch operations
-- Clear cache with `clearCacheByPattern()` after mutations
+### Database & Backend Performance
+- SQLite via `bun:sqlite` with tuned PRAGMAs (`journal_mode=WAL`, `synchronous=NORMAL`, `temp_store=MEMORY`, `mmap_size=268435456`, `cache_size=-64000`, `busy_timeout=5000`, `foreign_keys=ON`) and covering/expression indexes in `021_performance_indexes.sql`
+- Use `DatabaseService` with bounded query caching (60s TTL), transactions for batch writes, and `clearCacheByPattern()` after mutations
+- Auth uses native `Bun.password` (bcrypt) and 120s in-memory session `last_accessed_at` write-throttling (`SessionService.clearTouchCache` on invalidation)
+- Scheduled RSS polling uses bounded `ETag` / `Last-Modified` conditional requests (HTTP `304` zero-parse skip); manual updates bypass conditional headers
+- `MatcherService` caches pre-compiled subscription rules; `AnalyticsService` / `KeywordAnalyticsService` use single-pass `.iterate()` streaming over `julianday(pub_date)` indexes
+
+### UI Architecture & Visual System
+- Restored `705f5d9` native Hono server-rendered JSX (`src/components/`) + vanilla JS/CSS/SVG (`public/`), zero client-side framework
+- Apple Minimalist HIG surfaces (`#f5f5f7` / `#ffffff` light, `#161618` / `#1c1c1e` dark) with Indigo-Blurple accent (`#635bff` light, `#7a73ff` dark), frosted 10px rounded dropdowns (`controls.js`), and `.is-spinning` refresh animation
+
+### Git Commit Convention
+- Use **Chinese Conventional Commits**: `<type>(<scope>): <中文摘要>` (e.g. `feat(ui): ...`, `fix(rss): ...`, `perf(backend): ...`, `style(ui): ...`, `docs: ...`)
+- Group commits logically by concern, run `bun install --frozen-lockfile`, `bun test`, `bun run build`, and `bun run scripts/verify-bundle.ts` before pushing, and never force-push `main`
 
 ### Logging
 - Use `logger` utility with category methods:

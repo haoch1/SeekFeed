@@ -1,11 +1,13 @@
 # SeekFeed
 
 [![SeekFeed CI](https://github.com/haoch1/SeekFeed/actions/workflows/docker-build.yml/badge.svg)](https://github.com/haoch1/SeekFeed/actions/workflows/docker-build.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-0066cc.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-635bff.svg)](LICENSE)
 
 面向 **NodeSeek** 社区的轻量级自托管监控与分析平台。基于 **Bun + Hono + SQLite** 构建，提供 RSS 实时采集、关键词组合订阅、Telegram 即时推送与多维社区统计分析。
 
-> **架构原则**：服务端 Hono JSX 渲染 + 原生 JavaScript / SVG，无重型前端框架、无常驻浏览器，单容器低内存运行（默认限制 256 MiB / 0.5 CPU）。
+> **架构原则**：回归简洁稳定的服务端 Hono JSX 渲染 + 原生 JavaScript / SVG 架构，无重型前端框架、无常驻浏览器，单容器低内存运行（默认限制 256 MiB / 0.5 CPU）。
+>
+> **性能特性**：SQLite WAL + 高性能 PRAGMA 与 `021_performance_indexes.sql` 覆盖/表达式索引、120 秒会话写入节流、原生 `Bun.password`、定时 RSS 条件 `304` 跳过、预编译匹配规则缓存及单遍流式统计聚合。
 >
 > **关于热榜**：热榜功能已从 `main` 分支移除并归档至 [`codex/archive-hot-ranking`](https://github.com/haoch1/SeekFeed/tree/codex/archive-hot-ranking) 分支，说明见 [热榜归档](docs/hot-ranking.md)。
 
@@ -23,7 +25,7 @@
 | **采集诊断** | 记录 RSS 同步质量与运行状态，支持当前帖子内容同步 |
 | **账号与安全** | 单管理员认证、自定义头像（256×256 PNG）、可选会话有效期（1 小时 ~ 30 天）、多设备会话查看与独立撤销 |
 
-界面支持**浅色 / 深色 / 跟随系统**三种外观模式、键盘导航、移动端适配以及 PWA 安装。
+界面采用 **Apple 极简风 HIG** 表面层级（浅色 `#f5f5f7` / `#ffffff`，深色 `#161618` / `#1c1c1e`）搭配**靛蓝紫（`#635bff` / `#7a73ff`）**主题色，提供自定义毛玻璃圆角下拉菜单、刷新按钮旋转微动效、**浅色 / 深色 / 跟随系统**三种外观模式、键盘导航、移动端适配以及 PWA 安装。
 
 ---
 
@@ -126,7 +128,7 @@ bun run start        # 启动生产构建
 
 - [项目简介](ABOUT.md) · [文档索引](docs/README.md) · [API 文档](API.md)
 - [Docker 部署](docs/Docker.md) · [CI/CD 说明](docs/CI-CD.md) · [统计口径](docs/analytics.md)
-- [采集与数据质量](docs/collection-insights.md) · [界面规范](docs/style-guide.md) · [开发指南](CONTRIBUTING.md)
+- [采集与数据质量](docs/collection-insights.md) · [界面规范](docs/style-guide.md) · [性能与架构优化](docs/OPTIMIZATION.md) · [开发指南](CONTRIBUTING.md)
 
 ## 许可证
 
