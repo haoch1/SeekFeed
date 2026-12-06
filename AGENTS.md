@@ -14,7 +14,7 @@
 
 ## 数据与兼容硬性约束
 
-1. **严禁破坏既有数据库兼容**：不得删除或改写 `src/database/migrations/001`–`019` 的既有 SQL，所有新表结构或索引变更必须以递增编号的幂等迁移文件追加。
+1. **严禁破坏既有数据库兼容**：不得删除或改写 `src/database/migrations/001`–`020` 的既有 SQL，所有新表结构或索引变更必须以递增编号的幂等迁移文件追加（v2 性能索引位于 `021_performance_indexes.sql`）。
 2. **访客隐私隔离不可退化**：未登录状态下，`/api/posts`、`/api/stats`、`/api/stats/analytics` 不得泄露 `push_status`、`sub_id`、`push_date`、`match_dismissed`、`bot_token`、`chat_id` 或订阅规则明细，私有筛选参数必须返回 `401`。
 
 ## 必跑验证清单
