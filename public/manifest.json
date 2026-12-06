@@ -1,32 +1,45 @@
 {
-  "name": "SeekFeed",
-  "short_name": "SeekFeed",
-  "description": "NodeSeek RSS 实时订阅监控、关键词智能匹配与数据分析控制台",
-  "start_url": "/",
-  "scope": "/",
-  "display": "standalone",
-  "orientation": "any",
-  "background_color": "#f6f9fc",
-  "theme_color": "#635bff",
-  "lang": "zh-CN",
-  "icons": [
-    {
-      "src": "/icons/seekfeed.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
-    },
-    {
-      "src": "/icons/seekfeed-192.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any maskable"
-    },
-    {
-      "src": "/icons/seekfeed-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
-    }
-  ]
+    "id": "/",
+    "name": "SeekFeed",
+    "short_name": "SeekFeed",
+    "description": "SeekFeed · NodeSeek 新帖监控与 Telegram 消息通知",
+    "start_url": "/posts",
+    "display": "standalone",
+    "background_color": "#f5f5f7",
+    "theme_color": "#635bff",
+    "scope": "/",
+    "lang": "zh-CN",
+    "categories": [
+        "utilities",
+        "productivity",
+        "news"
+    ],
+    "icons": [
+        {
+            "src": "/icons/seekfeed-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "any"
+        },
+        {
+            "src": "/icons/seekfeed-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "any"
+        }
+    ],
+    "shortcuts": [
+        {
+            "name": "最新帖子",
+            "short_name": "最新帖子",
+            "description": "打开 SeekFeed 控制台",
+            "url": "/posts",
+            "icons": [
+                {
+                    "src": "/icons/seekfeed-192.png",
+                    "sizes": "192x192"
+                }
+            ]
+        }
+    ]
 }

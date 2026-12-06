@@ -1,378 +1,730 @@
+import { optionalSession, requireSession } from '../middleware/session';
 import { Hono } from 'hono';
-import { getCohortAnalytics, getKeywordAnalytics } from '../core/analytics';
-import { requireAuthMiddleware } from '../core/auth';
-import { CATEGORY_LABELS, getCategoryLabel } from '../core/config';
-import type { SeekFeedDB } from '../core/db';
-import type { MatcherService } from '../core/matcher';
-import type { RssService } from '../core/rss';
-import type { SchedulerService } from '../core/scheduler';
-import type { TelegramService } from '../core/telegram';
-import type { AppVariables, Post, PostWithSub, PublicPost } from '../core/types';
+import { z } from 'zod';
+import { DatabaseService } from '../services/database';
+import { AuthService } from '../services/auth';
+import { RSSService } from '../services/rss';
+import { TelegramWebhookService } from '../services/telegram/webhook';
+import { TelegramPushService } from '../services/telegram/push';
+import { telegramTestMessage } from '../services/telegram/messages';
+import { MatcherService } from '../services/matcher';
+import { createValidationMiddleware, createQueryValidationMiddleware, createParamValidationMiddleware } from '../utils/validation';
+import { createSuccessResponse, createErrorResponse } from '../utils/helpers';
 import {
-  configUpdateSchema,
-  formatZodError,
-  keywordSubCreateSchema,
-  keywordSubUpdateSchema,
-  postListQuerySchema,
-} from '../core/validation';
+    baseConfigUpdateSchema,
+    botTokenSchema,
+    keywordSubSchema,
+    keywordSubUpdateSchema,
+    paginationSchema,
+    idParamSchema
+} from '../utils/validation';
+import type { ContextVariables } from '../types';
+import { getEnvConfig } from '../config/env';
+import cadence from '../config/cadence.json';
+import { logger } from '../utils/logger';
+import { getScheduler } from '../services/runtime';
 
-function sanitizePostForGuest(post: PostWithSub): PublicPost {
-  return {
-    id: post.id,
-    post_id: post.post_id,
-    title: post.title,
-    memo: post.memo,
-    category: post.category,
-    creator: post.creator,
-    pub_date: post.pub_date,
-    created_at: post.created_at,
-  };
+/**
+ * 智能构建 Webhook URL，考虑 CDN 代理情况
+ */
+function buildWebhookUrl(c: any): string {
+    const envConfig = getEnvConfig();
+    
+    // 优先使用环境变量配置的 Webhook URL
+    if (envConfig.TELEGRAM_WEBHOOK_URL) {
+        logger.debug('使用环境变量配置的 Webhook URL:', envConfig.TELEGRAM_WEBHOOK_URL);
+        return envConfig.TELEGRAM_WEBHOOK_URL;
+    }
+    
+    // 获取各种可能的协议指示器
+    const proto = c.req.header('x-forwarded-proto') || 
+                  c.req.header('cf-visitor') || 
+                  c.req.header('x-forwarded-ssl');
+    
+    // Cloudflare 特殊处理
+    const cfVisitor = c.req.header('cf-visitor');
+    let isHttps = false;
+    
+    if (cfVisitor) {
+        try {
+            const visitor = JSON.parse(cfVisitor);
+            isHttps = visitor.scheme === 'https';
+        } catch (e) {
+            // 如果解析失败，使用其他方法
+            logger.warn('解析 cf-visitor 头失败:', e);
+        }
+    }
+    
+    // 多种HTTPS检测方式
+    if (!isHttps) {
+        isHttps = proto === 'https' ||
+                  c.req.header('x-forwarded-ssl') === 'on' ||
+                  c.req.header('x-forwarded-port') === '443' ||
+                  c.req.url.startsWith('https://');
+    }
+    
+    // 获取主机名
+    const host = c.req.header('x-forwarded-host') || 
+                 c.req.header('host') || 
+                 new URL(c.req.url).host;
+    
+    // 构建完整URL
+    const protocol = isHttps ? 'https' : 'http';
+    const webhookUrl = `${protocol}://${host}/telegram/webhook`;
+    
+    logger.debug('URL构建详情:', {
+        'cf-visitor': cfVisitor,
+        'x-forwarded-proto': c.req.header('x-forwarded-proto'),
+        'x-forwarded-ssl': c.req.header('x-forwarded-ssl'),
+        'x-forwarded-port': c.req.header('x-forwarded-port'),
+        'x-forwarded-host': c.req.header('x-forwarded-host'),
+        'host': host,
+        'detected-https': isHttps,
+        'final-url': webhookUrl
+    });
+    
+    return webhookUrl;
 }
 
-function maskToken(token: string | null): string {
-  if (!token) return '';
-  const idx = token.indexOf(':');
-  if (idx <= 0) return '••••';
-  return `${token.slice(0, idx)}:••••${token.slice(-4)}`;
+type Variables = ContextVariables & {
+    authService: AuthService;
 }
 
-export function createApiRoutes(deps: {
-  db: SeekFeedDB;
-  rss: RssService;
-  matcher: MatcherService;
-  telegram: TelegramService;
-  scheduler: SchedulerService;
-}): Hono<{ Variables: AppVariables }> {
-  const { db, rss, telegram, scheduler } = deps;
-  const router = new Hono<{ Variables: AppVariables }>();
+export const apiRoutes = new Hono<{ Variables: Variables }>();
+// Retired endpoints are inert even if an old deployment still sets HOT_* variables.
+for (const path of ['/hot', '/hot/*']) apiRoutes.all(path, c =>
+    c.json(createErrorResponse('热榜功能已停用'), 410));
+apiRoutes.use('*', optionalSession);
 
-  // 已下线热榜接口固定返回 410
-  router.all('/hot', (c) => c.json({ success: false, message: '热榜功能已下线' }, 410));
-  router.all('/hot/*', (c) => c.json({ success: false, message: '热榜功能已下线' }, 410));
+// 公开路由（无需认证）
+apiRoutes.get('/posts', createQueryValidationMiddleware(paginationSchema), async (c) => {
+    try {
+        const query = c.get('validatedQuery');
+        const dbService = c.get('dbService');
 
-  // 公开与鉴权混合帖子列表（访客严格隔离私有状态字段）
-  router.get('/posts', (c) => {
-    const user = c.get('user');
-    const parsed = postListQuerySchema.safeParse(c.req.query());
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
-    }
+        const authenticated = Boolean(c.get('sessionData'));
+        if (!authenticated && ['pushStatus', 'pushStatusIn', 'pushStatusNot', 'subId'].some(key => c.req.query(key) !== undefined)) {
+            return c.json(createErrorResponse('请先登录后查看订阅命中和推送状态'), 401);
+        }
 
-    const q = parsed.data;
-    const hasPrivateFilter =
-      q.pushStatus !== undefined ||
-      q.pushStatusIn !== undefined ||
-      q.pushStatusNot !== undefined ||
-      q.subId !== undefined;
+        // 解析 pushStatusIn 参数（格式: "1,3"）
+        let pushStatusIn: number[] | undefined;
+        if (query.pushStatusIn) {
+            pushStatusIn = query.pushStatusIn.split(',').map((s: string) => parseInt(s.trim(), 10)).filter((n: number) => !isNaN(n));
+        }
 
-    if (!user && hasPrivateFilter) {
-      return c.json({ success: false, message: '请先登录查看推送状态与订阅过滤结果' }, 401);
-    }
-
-    let pushStatusIn: number[] | undefined;
-    if (q.pushStatusIn) {
-      pushStatusIn = q.pushStatusIn
-        .split(',')
-        .map((n) => Number.parseInt(n.trim(), 10))
-        .filter((n) => Number.isInteger(n) && n >= 0 && n <= 3);
-    }
-
-    const result = db.getPostsWithPagination({
-      page: q.page,
-      limit: q.limit,
-      pushStatus: q.pushStatus,
-      pushStatusIn,
-      pushStatusNot: q.pushStatusNot,
-      creator: q.creator,
-      category: q.category,
-      search: q.search,
-      searchMode: q.searchMode,
-      subId: q.subId,
-    });
-
-    const posts = user
-      ? result.posts.map((p) => ({ ...p, categoryLabel: getCategoryLabel(p.category) }))
-      : result.posts.map((p) => ({ ...sanitizePostForGuest(p), categoryLabel: getCategoryLabel(p.category) }));
-
-    return c.json({
-      success: true,
-      data: {
-        posts,
-        total: result.total,
-        page: result.page,
-        limit: result.limit,
-        totalPages: result.totalPages,
-      },
-    });
-  });
-
-  // 综合统计（访客仅返回公开计数，隐藏推送/命中与订阅统计）
-  router.get('/stats', (c) => {
-    const user = c.get('user');
-    const full = db.getComprehensiveStats();
-    if (!user) {
-      return c.json({
-        success: true,
-        data: {
-          total_posts: full.total_posts,
-          today_posts: full.today_posts,
-          last_update: full.last_update,
-        },
-      });
-    }
-    return c.json({ success: true, data: full });
-  });
-
-  // 全量/区间趋势与分布统计
-  router.get('/stats/analytics', (c) => {
-    const user = c.get('user');
-    const rawDays = c.req.query('days');
-    const days = rawDays !== undefined ? Math.max(0, Number.parseInt(rawDays, 10) || 0) : 30;
-    const data = getCohortAnalytics(db, { days, includePrivate: Boolean(user) });
-    return c.json({ success: true, data });
-  });
-
-  // 单关键词深度时段分析
-  router.get('/stats/keywords', (c) => {
-    const q = (c.req.query('q') || '').trim();
-    const date = c.req.query('date') || undefined;
-    const mode = c.req.query('mode') === 'fuzzy' ? 'fuzzy' : 'contains';
-    const rawDays = c.req.query('days');
-    const days = rawDays !== undefined ? Math.max(1, Math.min(365, Number.parseInt(rawDays, 10) || 30)) : 30;
-    const data = getKeywordAnalytics(db, { query: q, date, days, mode, limit: 30 });
-    return c.json({ success: true, data });
-  });
-
-  // RSS 调度状态（访客仅看到运行概览）
-  router.get('/rss/status', (c) => {
-    const user = c.get('user');
-    const status = scheduler.getStatus();
-    const config = db.getBaseConfig();
-    return c.json({
-      success: true,
-      data: {
-        enabled: status.enabled,
-        running: status.running,
-        cycleInFlight: status.cycleInFlight,
-        intervalSeconds: status.intervalSeconds,
-        lastRunAt: status.lastRunAt,
-        lastStatus: status.lastStatus,
-        nextRunAt: status.nextRunAt,
-        categories: CATEGORY_LABELS,
-        ...(user
-          ? {
-              rssUrl: config?.rss_url,
-              rssProxy: config?.rss_proxy || '',
-              consecutiveErrors: status.consecutiveErrors,
+        const result = dbService.getPostsWithPagination(
+            query.page,
+            query.limit,
+            {
+                pushStatus: query.pushStatus,
+                pushStatusIn,
+                pushStatusNot: query.pushStatusNot,
+                creator: query.creator,
+                category: query.category,
+                search: query.search,
+                searchMode: query.searchMode,
+                subId: query.subId
             }
-          : {}),
-      },
-    });
-  });
+        );
 
-  // 以下均为受保护的管理接口，逐条显式挂载鉴权中间件
-  router.get('/config', requireAuthMiddleware(), (c) => {
-    const cfg = db.getBaseConfig();
-    if (!cfg) return c.json({ success: false, message: '配置尚未初始化' }, 404);
-    return c.json({
-      success: true,
-      data: {
-        username: cfg.username,
-        has_bot_token: Boolean(cfg.bot_token),
-        bot_token_masked: maskToken(cfg.bot_token),
-        chat_id: cfg.chat_id || '',
-        bound_user_name: cfg.bound_user_name || '',
-        bound_user_username: cfg.bound_user_username || '',
-        stop_push: cfg.stop_push,
-        only_title: cfg.only_title,
-        rss_url: cfg.rss_url,
-        rss_interval_seconds: cfg.rss_interval_seconds,
-        rss_proxy: cfg.rss_proxy || '',
-        telegram_mode: cfg.telegram_mode,
-        session_expiry_hours: cfg.session_expiry_hours,
-      },
-    });
-  });
+        const data = authenticated ? result : {
+            ...result,
+            posts: result.posts.map(({ post_id, title, memo, category, creator, pub_date }) => ({ post_id, title, memo, category, creator, pub_date })),
+        };
+        return c.json(createSuccessResponse(data));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取文章列表失败: ${error}`), 500);
+    }
+});
 
-  router.put('/config', requireAuthMiddleware(), async (c) => {
-    let body: unknown;
+// 获取图表统计数据（公开接口，无需认证）
+apiRoutes.get('/stats/charts', async (c) => {
     try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ success: false, message: '请求格式错误' }, 400);
+        const daysStr = c.req.query('days');
+        const days = daysStr !== undefined ? parseInt(daysStr, 10) : 7;
+        const validDays = isNaN(days) ? 7 : Math.max(-1, Math.min(365, days));
+
+        const dbService = c.get('dbService');
+        const last24hStats = dbService.getLast24HoursPostStats();
+        const categoryStats = dbService.getCategoryDistribution(validDays);
+
+        return c.json(createSuccessResponse({ hourly: last24hStats, category: categoryStats }));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取图表数据失败: ${error}`), 500);
     }
+});
 
-    const parsed = configUpdateSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
+// Session 中间件
+const analyticsQuery = z.object({
+    days: z.coerce.number().refine(value => [-1, 7, 30, 0].includes(value)).default(-1),
+    offset: z.coerce.number().int().min(-840).max(840).default(0),
+    category: z.string().trim().max(100).default(''),
+});
+apiRoutes.get('/stats/analytics', createQueryValidationMiddleware(analyticsQuery), (c) => {
+    const { days, offset, category } = c.get('validatedQuery');
+    const { ranking, ruleStats, ...publicData } = c.get('dbService').getAnalytics(days, offset, category);
+    if (!c.get('sessionData')) {
+        const { period, totals, trend, categories, availableCategories, authors, authorDistribution, activity, topics } = publicData;
+        return c.json(createSuccessResponse({
+            period, totals: { posts: totals.posts, authors: totals.authors },
+            trend: trend.map(({ time, count }) => ({ time, count })),
+            categories: categories.map(({ category, count, authors }) => ({ category, count, authors })),
+            availableCategories, authors: authors.map(({ creator, count }) => ({ creator, count })),
+            authorDistribution, activity, topics,
+        }));
     }
+    return c.json(createSuccessResponse(publicData));
+});
 
-    const data = parsed.data;
-    const prev = db.getBaseConfig();
-    const updated = db.updateBaseConfig({
-      telegram_mode: data.telegram_mode,
-      bot_token: data.bot_token !== undefined ? data.bot_token.trim() || null : undefined,
-      chat_id: data.chat_id !== undefined ? data.chat_id.trim() || null : undefined,
-      bound_user_name: data.bound_user_name !== undefined ? data.bound_user_name.trim() || null : undefined,
-      bound_user_username:
-        data.bound_user_username !== undefined ? data.bound_user_username.replace(/^@/, '').trim() || null : undefined,
-      stop_push: data.stop_push,
-      only_title: data.only_title,
-      rss_url: data.rss_url,
-      rss_interval_seconds: data.rss_interval_seconds,
-      rss_proxy: data.rss_proxy !== undefined ? data.rss_proxy.trim() || null : undefined,
-    });
-
-    if (
-      (data.rss_url !== undefined && data.rss_url !== prev?.rss_url) ||
-      (data.rss_proxy !== undefined && data.rss_proxy !== prev?.rss_proxy)
-    ) {
-      rss.clearConditionalCache();
-    }
-    if (data.rss_interval_seconds !== undefined) {
-      scheduler.reschedule();
-    }
-
-    return c.json({
-      success: true,
-      message: '配置已保存',
-      data: updated
-        ? {
-            has_bot_token: Boolean(updated.bot_token),
-            bot_token_masked: maskToken(updated.bot_token),
-            chat_id: updated.chat_id || '',
-            bound_user_name: updated.bound_user_name || '',
-            bound_user_username: updated.bound_user_username || '',
-            stop_push: updated.stop_push,
-            only_title: updated.only_title,
-            rss_url: updated.rss_url,
-            rss_interval_seconds: updated.rss_interval_seconds,
-            rss_proxy: updated.rss_proxy || '',
-            telegram_mode: updated.telegram_mode,
-          }
-        : null,
-    });
-  });
-
-  const handleManualRefresh = async () => {
-    const cycle = await scheduler.runCycle({ bypassConditional: true });
-    return {
-      success: true,
-      message: cycle.alreadyRunning ? '后台采集正在进行中' : '已完成一次即时拉取与规则匹配',
-      data: {
-        ...cycle,
-        stats: db.getComprehensiveStats(),
-      },
+apiRoutes.get('/stats/overview', (c) => {
+    const db = c.get('dbService');
+    const stats = c.get('sessionData') ? db.getComprehensiveStats() : {
+        total_posts: db.getPostsCount(),
+        today_posts: db.getTodayPostsCount(),
+        last_update: db.getLastUpdateTime(),
     };
-  };
+    return c.json(createSuccessResponse(stats));
+});
 
-  router.post('/rss/check', requireAuthMiddleware(), async (c) => c.json(await handleManualRefresh()));
-  router.post('/rss/refresh', requireAuthMiddleware(), async (c) => c.json(await handleManualRefresh()));
+const keywordAnalyticsQuery = z.object({
+    q: z.string().trim().min(1).max(60),
+    compare1: z.string().trim().max(60).default(''),
+    compare2: z.string().trim().max(60).default(''),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
+        const parsed = new Date(`${value}T00:00:00Z`);
+        return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+    }),
+    offset: z.coerce.number().int().min(-840).max(840).default(0),
+    scope: z.enum(['title', 'content']).default('title'),
+});
+apiRoutes.get('/stats/keywords', createQueryValidationMiddleware(keywordAnalyticsQuery), c => {
+    const { q, compare1, compare2, date, offset, scope } = c.get('validatedQuery');
+    if (Date.parse(`${date}T00:00:00Z`) - offset * 60000 > Date.now()) return c.json(createErrorResponse('请选择今天或之前的日期'), 400);
+    const terms = [q, compare1, compare2].filter(Boolean).filter((term, index, all) => all.findIndex(value => value.normalize('NFKC').toLowerCase() === term.normalize('NFKC').toLowerCase()) === index);
+    return c.json(createSuccessResponse(c.get('dbService').getKeywordAnalytics(terms, date, offset, scope)));
+});
 
-  router.get('/subscriptions', requireAuthMiddleware(), (c) => {
-    const subs = db.getAllKeywordSubs();
-    return c.json({ success: true, data: subs });
-  });
+// 应用Session中间件到所有后续API路由
+apiRoutes.use('*', requireSession);
 
-  router.post('/subscriptions', requireAuthMiddleware(), async (c) => {
-    let body: unknown;
+
+apiRoutes.get('/collection/quality', c => c.json(createSuccessResponse(c.get('dbService').getCollectionInsights().quality())));
+
+apiRoutes.delete('/matched-posts/:id', createParamValidationMiddleware(idParamSchema), c => {
+    const { id } = c.get('validatedParams');
+    if (!c.get('dbService').dismissMatchedPost(id)) {
+        return c.json(createErrorResponse('命中帖子不存在'), 404);
+    }
+    return c.json(createSuccessResponse({ postId: id }, '已从命中订阅删除'));
+});
+
+apiRoutes.get('/stats/subscription-ranking', createQueryValidationMiddleware(analyticsQuery), (c) => {
+    const { days, offset } = c.get('validatedQuery');
+    const data = c.get('dbService').getAnalytics(days, offset);
+    return c.json(createSuccessResponse({ ranking: data.ranking, ruleStats: data.ruleStats, period: data.period }));
+});
+
+// 获取基础配置
+apiRoutes.get('/config', async (c) => {
     try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ success: false, message: '请求格式错误' }, 400);
-    }
-    const parsed = keywordSubCreateSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
-    }
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
 
-    const created = db.createKeywordSub({
-      keyword1: parsed.data.keyword1 || null,
-      keyword2: parsed.data.keyword2 || null,
-      keyword3: parsed.data.keyword3 || null,
-      creator: parsed.data.creator || null,
-      category: parsed.data.category || null,
-      enabled: parsed.data.enabled,
-      exclude_keywords: parsed.data.exclude_keywords,
-    });
-    return c.json({ success: true, message: '订阅规则已创建', data: created }, 201);
-  });
+        if (!config) {
+            return c.json(createErrorResponse('配置不存在'), 404);
+        }
 
-  router.put('/subscriptions/:id', requireAuthMiddleware(), async (c) => {
-    const id = Number.parseInt(c.req.param('id'), 10);
-    if (!Number.isInteger(id) || id <= 0) {
-      return c.json({ success: false, message: '订阅 ID 无效' }, 400);
+        // 不返回密码
+        const { password, ...safeConfig } = config;
+
+        return c.json(createSuccessResponse(safeConfig));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取配置失败: ${error}`), 500);
     }
-    let body: unknown;
+});
+
+// 更新基础配置
+apiRoutes.put('/config', createValidationMiddleware(baseConfigUpdateSchema), async (c) => {
     try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ success: false, message: '请求格式错误' }, 400);
-    }
-    const parsed = keywordSubUpdateSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
-    }
-    const updated = db.updateKeywordSub(id, {
-      keyword1: parsed.data.keyword1,
-      keyword2: parsed.data.keyword2,
-      keyword3: parsed.data.keyword3,
-      creator: parsed.data.creator,
-      category: parsed.data.category,
-      enabled: parsed.data.enabled,
-      exclude_keywords: parsed.data.exclude_keywords,
-    });
-    if (!updated) {
-      return c.json({ success: false, message: '订阅规则不存在' }, 404);
-    }
-    return c.json({ success: true, message: '订阅规则已更新', data: updated });
-  });
+        const validatedData = c.get('validatedData');
+        const dbService = c.get('dbService');
 
-  router.delete('/subscriptions/:id', requireAuthMiddleware(), (c) => {
-    const id = Number.parseInt(c.req.param('id'), 10);
-    if (!Number.isInteger(id) || id <= 0) {
-      return c.json({ success: false, message: '订阅 ID 无效' }, 400);
-    }
-    const deleted = db.deleteKeywordSub(id);
-    if (!deleted) {
-      return c.json({ success: false, message: '订阅规则不存在' }, 404);
-    }
-    return c.json({ success: true, message: '订阅规则已删除' });
-  });
+        const config = dbService.updateBaseConfig(validatedData);
 
-  router.post('/posts/:postId/dismiss', requireAuthMiddleware(), (c) => {
-    const postId = Number.parseInt(c.req.param('postId'), 10);
-    if (!Number.isInteger(postId) || postId <= 0) {
-      return c.json({ success: false, message: '帖子 ID 无效' }, 400);
-    }
-    const ok = db.dismissMatchedPost(postId);
-    if (!ok) {
-      return c.json({ success: false, message: '未找到可忽略的命中记录' }, 404);
-    }
-    return c.json({ success: true, message: '已移出命中列表' });
-  });
+        if (!config) {
+            return c.json(createErrorResponse('更新配置失败'), 500);
+        }
 
-  router.post('/posts/:postId/push', requireAuthMiddleware(), async (c) => {
-    const postId = Number.parseInt(c.req.param('postId'), 10);
-    if (!Number.isInteger(postId) || postId <= 0) {
-      return c.json({ success: false, message: '帖子 ID 无效' }, 400);
-    }
-    const post = db.getPostByPostId(postId) as Post | null;
-    if (!post) {
-      return c.json({ success: false, message: '帖子不存在' }, 404);
-    }
-    const sub = post.sub_id ? db.getKeywordSubById(post.sub_id) : null;
-    const pushed = await telegram.pushPost(post, sub, { force: true });
-    if (!pushed) {
-      return c.json({ success: false, message: '推送失败，请检查 Telegram Bot 配置或推送开关' }, 400);
-    }
-    return c.json({ success: true, message: '已手动推送至 Telegram' });
-  });
+        // 不返回密码
+        const { password, ...safeConfig } = config;
 
-  router.get('/collection/quality', requireAuthMiddleware(), (c) => {
-    const insights = db.getCollectionQualityInsights();
-    return c.json({ success: true, data: insights });
-  });
+        return c.json(createSuccessResponse(safeConfig, '配置更新成功'));
+    } catch (error) {
+        return c.json(createErrorResponse(`更新配置失败: ${error}`), 500);
+    }
+});
 
-  return router;
-}
+// 设置 Bot Token
+apiRoutes.post('/bot-token', createValidationMiddleware(botTokenSchema), async (c) => {
+    try {
+        const { bot_token, webhook_url } = c.get('validatedData');
+        const dbService = c.get('dbService');
+
+        // 创建 Telegram 服务实例来验证 token
+        const telegramService = new TelegramWebhookService(dbService, bot_token);
+
+        // 验证 Bot Token
+        const botInfo = await telegramService.getBotInfo();
+        if (!botInfo) {
+            return c.json(createErrorResponse('Bot Token 无效或无法连接到 Telegram'), 400);
+        }
+
+        // 设置 Bot 命令菜单
+        await telegramService.setBotCommands();
+
+        // 设置 Webhook
+        let webhookResult = { success: true, error: '', suggestions: [] };
+        let finalWebhookUrl = '';
+        
+        try {
+            if (webhook_url && webhook_url.trim()) {
+                // 使用用户提供的 webhook URL
+                finalWebhookUrl = webhook_url.trim();
+                logger.debug('使用用户提供的 Webhook URL:', finalWebhookUrl);
+            } else {
+                // 智能构建 Webhook URL
+                finalWebhookUrl = buildWebhookUrl(c);
+                logger.debug('自动构建的 Webhook URL:', finalWebhookUrl);
+            }
+            
+            webhookResult = await telegramService.setWebhook(finalWebhookUrl);
+            
+            if (!webhookResult.success) {
+                logger.error('Webhook 设置失败:', webhookResult.error);
+            }
+        } catch (error) {
+            logger.error('Webhook 设置异常:', error);
+            webhookResult = { 
+                success: false, 
+                error: `Webhook 设置异常: ${error}`,
+                suggestions: ['检查网络连接和服务器状态', '尝试稍后重试']
+            };
+        }
+
+        // 更新配置
+        const config = dbService.updateBaseConfig({ bot_token, ...(webhookResult.success ? { telegram_mode: 'webhook' as const } : {}) });
+
+        if (!config) {
+            return c.json(createErrorResponse('保存 Bot Token 失败'), 500);
+        }
+
+        // 构建响应消息
+        let message = 'Bot Token 设置成功，命令菜单已更新';
+        if (webhookResult.success) {
+            message += '，Webhook 已设置';
+        } else {
+            message += '，但 Webhook 设置失败';
+        }
+
+        return c.json(createSuccessResponse({
+            bot_info: botInfo,
+            webhook_url: finalWebhookUrl || null,
+            webhook_set: webhookResult.success,
+            webhook_error: webhookResult.error,
+            webhook_suggestions: webhookResult.suggestions,
+            message: message
+        }));
+    } catch (error) {
+        return c.json(createErrorResponse(`设置 Bot Token 失败: ${error}`), 500);
+    }
+});
+
+// 获取订阅列表
+apiRoutes.get('/subscriptions', createQueryValidationMiddleware(paginationSchema), async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const subscriptions = dbService.getAllKeywordSubs();
+
+        return c.json(createSuccessResponse(subscriptions));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取订阅列表失败: ${error}`), 500);
+    }
+});
+
+// 添加订阅
+apiRoutes.post('/subscriptions', createValidationMiddleware(keywordSubSchema), async (c) => {
+    try {
+        const validatedData = c.get('validatedData');
+        const dbService = c.get('dbService');
+
+        const subscription = dbService.createKeywordSub(validatedData);
+
+        return c.json(createSuccessResponse(subscription, '订阅添加成功'), 201);
+    } catch (error) {
+        return c.json(createErrorResponse(`添加订阅失败: ${error}`), 500);
+    }
+});
+
+// 更新订阅
+apiRoutes.put('/subscriptions/:id',
+    createParamValidationMiddleware(idParamSchema),
+    createValidationMiddleware(keywordSubUpdateSchema),
+    async (c) => {
+        try {
+            const { id } = c.get('validatedParams');
+            const validatedData = c.get('validatedData');
+            const dbService = c.get('dbService');
+
+            const existing = dbService.getKeywordSubById(id);
+            if (!existing) return c.json(createErrorResponse('订阅不存在'), 404);
+            const merged = { ...existing, ...validatedData };
+            if (![merged.keyword1, merged.keyword2, merged.keyword3, merged.creator, merged.category].some(value => value?.trim())) {
+                return c.json(createErrorResponse('至少需要提供一个关键词或过滤条件'), 400);
+            }
+            const subscription = dbService.updateKeywordSub(id, validatedData);
+
+            if (!subscription) {
+                return c.json(createErrorResponse('订阅不存在'), 404);
+            }
+
+            return c.json(createSuccessResponse(subscription, '订阅更新成功'));
+        } catch (error) {
+            return c.json(createErrorResponse(`更新订阅失败: ${error}`), 500);
+        }
+    }
+);
+
+// 删除订阅
+apiRoutes.delete('/subscriptions/:id', createParamValidationMiddleware(idParamSchema), async (c) => {
+    try {
+        const { id } = c.get('validatedParams');
+        const dbService = c.get('dbService');
+
+        const success = dbService.deleteKeywordSub(id);
+
+        if (!success) {
+            return c.json(createErrorResponse('订阅不存在'), 404);
+        }
+
+        return c.json(createSuccessResponse(null, '订阅删除成功'));
+    } catch (error) {
+        return c.json(createErrorResponse(`删除订阅失败: ${error}`), 500);
+    }
+});
+
+// 手动抓取 RSS
+apiRoutes.post('/rss/fetch', async (c) => {
+    try {
+        const scheduler = getScheduler();
+        if (!scheduler) return c.json(createErrorResponse('调度服务尚未启动'), 503);
+        const result = await scheduler.manualRSSTask();
+
+        if (result.success) {
+            return c.json(createSuccessResponse(result.data, result.message));
+        } else {
+            return c.json(createErrorResponse(result.message), 500);
+        }
+    } catch (error) {
+        return c.json(createErrorResponse(`RSS 抓取失败: ${error}`), 500);
+    }
+});
+
+// 手动推送文章
+apiRoutes.post('/posts/:postId/push/:subId',
+    createParamValidationMiddleware(z.object({
+        postId: z.coerce.number().int().positive(),
+        subId: z.coerce.number().int().positive()
+    })),
+    async (c) => {
+        try {
+            const { postId, subId } = c.get('validatedParams');
+            const dbService = c.get('dbService');
+            const config = dbService.getBaseConfig();
+
+            if (!config?.bot_token) {
+                return c.json(createErrorResponse('未配置 Telegram Bot Token'), 400);
+            }
+
+            const telegramService = new TelegramPushService(dbService, config.bot_token);
+            const matcherService = new MatcherService(dbService, telegramService);
+
+            const result = await matcherService.manualPushPost(postId, subId);
+
+            if (result.success) {
+                return c.json(createSuccessResponse(null, result.message));
+            } else {
+                return c.json(createErrorResponse(result.message), 400);
+            }
+        } catch (error) {
+            return c.json(createErrorResponse(`手动推送失败: ${error}`), 500);
+        }
+    }
+);
+
+// 获取统计信息
+apiRoutes.get('/stats', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const stats = dbService.getComprehensiveStats();
+
+        return c.json(createSuccessResponse(stats));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取统计信息失败: ${error}`), 500);
+    }
+});
+
+
+// 验证 RSS 源
+apiRoutes.get('/rss/validate', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const rssService = new RSSService(dbService);
+
+        const result = await rssService.validateRSSSource();
+
+        return c.json(createSuccessResponse(result));
+    } catch (error) {
+        return c.json(createErrorResponse(`验证 RSS 源失败: ${error}`), 500);
+    }
+});
+
+// 获取匹配统计
+apiRoutes.get('/match-stats', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
+
+        if (!config?.bot_token) {
+            return c.json(createErrorResponse('未配置 Telegram Bot Token'), 400);
+        }
+
+        const telegramService = new TelegramPushService(dbService, config.bot_token);
+        const matcherService = new MatcherService(dbService, telegramService);
+
+        const stats = matcherService.getMatchStats();
+
+        return c.json(createSuccessResponse(stats));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取匹配统计失败: ${error}`), 500);
+    }
+});
+
+// 获取 Telegram Bot 状态
+apiRoutes.get('/telegram/status', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
+
+        const statusData = {
+            configured: !!config?.bot_token,
+            connected: false,
+            bound: !!config?.chat_id,
+            bot_info: null,
+            config: {
+                has_bot_token: !!config?.bot_token,
+                has_chat_id: !!config?.chat_id,
+                bound_user_name: config?.bound_user_name || null,
+                bound_user_username: config?.bound_user_username || null,
+                stop_push: config?.stop_push === 1,
+                last_check_time: new Date().toISOString()
+            }
+        };
+
+        if (!config?.bot_token) {
+            return c.json(createSuccessResponse(statusData, 'Bot Token 未配置'));
+        }
+
+        try {
+            const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+            const botInfo = await telegramService.getBotInfo();
+            
+            if (botInfo) {
+                statusData.connected = true;
+                // 这里需要类型断言，确保类型兼容
+                statusData.bot_info = botInfo as any;
+                return c.json(createSuccessResponse(statusData, 'Bot 状态正常'));
+            } else {
+                return c.json(createSuccessResponse(statusData, 'Bot Token 无效或连接失败'));
+            }
+        } catch (error) {
+            return c.json(createSuccessResponse(statusData, `Bot 连接失败: ${error}`));
+        }
+    } catch (error) {
+        return c.json(createErrorResponse(`获取 Bot 状态失败: ${error}`), 500);
+    }
+});
+
+// 测试 Telegram 连接
+apiRoutes.post('/telegram/test', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
+
+        if (!config?.bot_token) {
+            return c.json(createErrorResponse('Bot Token 未配置'), 400);
+        }
+
+        const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+        
+        // 获取 Bot 信息
+        const botInfo = await telegramService.getBotInfo();
+        if (!botInfo) {
+            return c.json(createErrorResponse('Bot 连接失败，Token 可能无效'), 400);
+        }
+
+        // 如果有绑定的 chat_id，发送测试消息
+        if (config.chat_id) {
+            const sendResult = await telegramService.sendMessage(config.chat_id, telegramTestMessage('连接测试', 'Bot 连接正常。'), true);
+            
+            return c.json(createSuccessResponse({
+                bot_info: botInfo,
+                message_sent: sendResult
+            }, sendResult ? 'Telegram 连接测试成功，消息已发送' : 'Bot 连接正常，但消息发送失败'));
+        } else {
+            return c.json(createSuccessResponse({
+                bot_info: botInfo,
+                message_sent: false
+            }, 'Bot 连接正常，但未绑定用户'));
+        }
+    } catch (error) {
+        return c.json(createErrorResponse(`测试连接失败: ${error}`), 500);
+    }
+});
+
+// 解除用户绑定
+apiRoutes.post('/telegram/unbind', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        
+        const config = dbService.updateBaseConfig({
+            chat_id: '',
+            bound_user_name: undefined,
+            bound_user_username: undefined
+        });
+
+        if (!config) {
+            return c.json(createErrorResponse('解除绑定失败'), 500);
+        }
+
+        return c.json(createSuccessResponse(null, '用户绑定已解除'));
+    } catch (error) {
+        return c.json(createErrorResponse(`解除绑定失败: ${error}`), 500);
+    }
+});
+
+// 发送测试消息
+apiRoutes.post('/telegram/send-test', createValidationMiddleware(z.object({
+    message: z.string().optional()
+})), async (c) => {
+    try {
+        const { message } = c.get('validatedData');
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
+
+        if (!config?.bot_token) {
+            return c.json(createErrorResponse('Bot Token 未配置'), 400);
+        }
+
+        if (!config.chat_id) {
+            return c.json(createErrorResponse('用户未绑定'), 400);
+        }
+
+        const telegramService = new TelegramPushService(dbService, config.bot_token);
+        
+        const result = await telegramService.testSendMessage(config.chat_id, message);
+
+        if (result) {
+            return c.json(createSuccessResponse(null, '测试消息发送成功'));
+        } else {
+            return c.json(createErrorResponse('消息发送失败'), 400);
+        }
+    } catch (error) {
+        return c.json(createErrorResponse(`发送测试消息失败: ${error}`), 500);
+    }
+});
+
+// ==================== RSS 配置接口 ====================
+
+// 获取 RSS 配置
+apiRoutes.get('/rss/config', async (c) => {
+    try {
+        const dbService = c.get('dbService');
+        const config = dbService.getBaseConfig();
+
+        if (!config) {
+            return c.json(createErrorResponse('配置不存在'), 404);
+        }
+
+        return c.json(createSuccessResponse({
+            rss_url: config.rss_url || 'https://rss.nodeseek.com/',
+            rss_interval_seconds: config.rss_interval_seconds || cadence.rssIntervalSeconds,
+            rss_proxy: config.rss_proxy || '',
+        }));
+    } catch (error) {
+        return c.json(createErrorResponse(`获取 RSS 配置失败: ${error}`), 500);
+    }
+});
+
+// 更新 RSS 配置
+apiRoutes.put('/rss/config', createValidationMiddleware(z.object({
+    rss_url: z.string().url().optional(),
+    rss_interval_seconds: z.number().int().min(10).max(3600).optional(),
+    rss_proxy: z.string().optional(),
+})), async (c) => {
+    try {
+        const validatedData = c.get('validatedData');
+        const dbService = c.get('dbService');
+
+        // 更新数据库配置
+        const config = dbService.updateBaseConfig(validatedData);
+
+        if (!config) {
+            return c.json(createErrorResponse('更新 RSS 配置失败'), 500);
+        }
+
+        return c.json(createSuccessResponse({
+            rss_url: config.rss_url,
+            rss_interval_seconds: config.rss_interval_seconds,
+            rss_proxy: config.rss_proxy,
+        }, 'RSS 配置更新成功'));
+    } catch (error) {
+        return c.json(createErrorResponse(`更新 RSS 配置失败: ${error}`), 500);
+    }
+});
+
+// 重启 RSS 任务（在配置更新后调用）
+apiRoutes.post('/rss/restart', async (c) => {
+    try {
+        const schedulerService = getScheduler();
+        if (schedulerService) {
+            schedulerService.restartRSSTask();
+            return c.json(createSuccessResponse(null, 'RSS 任务已重启'));
+        } else {
+            return c.json(createErrorResponse('调度服务未启动'), 500);
+        }
+    } catch (error) {
+        return c.json(createErrorResponse(`重启 RSS 任务失败: ${error}`), 500);
+    }
+});
+
+// 测试 RSS 连接
+apiRoutes.post('/rss/test-connection', createValidationMiddleware(z.object({
+    rss_url: z.string().url().optional(),
+})), async (c) => {
+    try {
+        const { rss_url } = c.get('validatedData');
+        const dbService = c.get('dbService');
+        const rssService = new RSSService(dbService);
+
+        // 如果传入了 url 则测试指定 url，否则测试当前配置
+        const testUrl = rss_url;
+        const result = testUrl 
+            ? await rssService.validateRSSUrl(testUrl)
+            : await rssService.validateRSSSource();
+
+        return c.json(createSuccessResponse(result, result.accessible ? 'RSS 源连接测试成功' : 'RSS 源连接测试失败'));
+    } catch (error) {
+        return c.json(createErrorResponse(`RSS 连接测试失败: ${error}`), 500);
+    }
+});

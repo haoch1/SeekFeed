@@ -1,147 +1,122 @@
 import { Hono } from 'hono';
-import { requireAuthMiddleware } from '../core/auth';
-import type { SeekFeedDB } from '../core/db';
-import type { TelegramService, TelegramUpdate } from '../core/telegram';
-import type { AppVariables } from '../core/types';
-import { formatZodError, telegramTokenSchema } from '../core/validation';
+import { TelegramWebhookService } from '../services/telegram/webhook';
+import { TelegramPushService } from '../services/telegram/push';
+import { createSuccessResponse, createErrorResponse } from '../utils/helpers';
+import type { ContextVariables } from '../types';
+import { logger } from '../utils/logger';
+import { requireSession } from '../middleware/session';
 
-export function createTelegramRoutes(db: SeekFeedDB, telegram: TelegramService): Hono<{ Variables: AppVariables }> {
-  const router = new Hono<{ Variables: AppVariables }>();
+type Variables = ContextVariables;
 
-  router.post('/webhook', async (c) => {
-    const secretHeader = c.req.header('x-telegram-bot-api-secret-token');
-    if (!telegram.verifyWebhookSecretHeader(secretHeader)) {
-      return c.json({ success: false, message: 'Webhook 签名验证失败' }, 401);
+export const telegramRoutes = new Hono<{ Variables: Variables }>();
+
+telegramRoutes.use('/set-webhook', requireSession);
+telegramRoutes.use('/bot-info', requireSession);
+telegramRoutes.use('/test-message', requireSession);
+
+// Telegram Webhook 处理
+telegramRoutes.post('/webhook', async (c) => {
+  try {
+    const dbService = c.get('dbService');
+    const config = dbService.getBaseConfig();
+    
+    if (!config?.bot_token) {
+      logger.error('未配置 Telegram Bot Token');
+      return c.json(createErrorResponse('未配置 Bot Token'), 400);
     }
+    
+    // 创建 Telegram 服务实例
+    const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+    
+    // 获取 webhook 处理器并处理请求
+    const webhookHandler = telegramService.getWebhookCallback();
+    return await webhookHandler(c.req.raw);
+    
+  } catch (error) {
+    logger.error('处理 Telegram webhook 失败:', error);
+    return c.json(createErrorResponse(`处理 webhook 失败: ${error}`), 500);
+  }
+});
 
-    let update: TelegramUpdate;
-    try {
-      update = (await c.req.json()) as TelegramUpdate;
-    } catch {
-      return c.json({ success: false, message: '无效的更新载荷' }, 400);
+// 设置 Webhook URL
+telegramRoutes.post('/set-webhook', async (c) => {
+  try {
+    const body = await c.req.json();
+    const { webhookUrl } = body;
+    
+    if (!webhookUrl) {
+      return c.json(createErrorResponse('请提供 webhook URL'), 400);
     }
-
-    await telegram.handleUpdate(update);
-    return c.json({ ok: true });
-  });
-
-  router.use('/status', requireAuthMiddleware());
-  router.use('/verify', requireAuthMiddleware());
-  router.use('/setup-webhook', requireAuthMiddleware());
-  router.use('/setup-polling', requireAuthMiddleware());
-  router.use('/disable', requireAuthMiddleware());
-  router.use('/test-push', requireAuthMiddleware());
-
-  router.get('/status', (c) => {
-    const cfg = db.getBaseConfig();
-    const urlObj = new URL(c.req.url);
-    return c.json({
-      success: true,
-      data: {
-        telegram_mode: cfg?.telegram_mode || 'disabled',
-        has_bot_token: Boolean(cfg?.bot_token),
-        polling_active: telegram.isPolling(),
-        chat_id: cfg?.chat_id || '',
-        bound_user_name: cfg?.bound_user_name || '',
-        bound_user_username: cfg?.bound_user_username || '',
-        stop_push: Boolean(cfg?.stop_push),
-        only_title: Boolean(cfg?.only_title),
-        suggested_webhook_url: `${urlObj.origin}/telegram/webhook`,
-      },
-    });
-  });
-
-  router.post('/verify', async (c) => {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ success: false, message: '请求格式错误' }, 400);
+    
+    const dbService = c.get('dbService');
+    const config = dbService.getBaseConfig();
+    
+    if (!config?.bot_token) {
+      return c.json(createErrorResponse('未配置 Bot Token'), 400);
     }
-    const tokenInput = (body as { bot_token?: string })?.bot_token?.trim() || db.getBaseConfig()?.bot_token || '';
-    const parsed = telegramTokenSchema.safeParse({ bot_token: tokenInput });
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
+    
+    const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+    const success = await telegramService.setWebhook(webhookUrl);
+    
+    if (success.success) {
+      return c.json(createSuccessResponse(null, 'Webhook 设置成功'));
+    } else {
+      return c.json(createErrorResponse('Webhook 设置失败'), 500);
     }
+  } catch (error) {
+    return c.json(createErrorResponse(`设置 Webhook 失败: ${error}`), 500);
+  }
+});
 
-    const res = await telegram.verifyBotToken(parsed.data.bot_token);
-    if (!res.ok) {
-      return c.json({ success: false, message: res.error || 'Bot 验证失败' }, 400);
+// 获取 Bot 信息
+telegramRoutes.get('/bot-info', async (c) => {
+  try {
+    const dbService = c.get('dbService');
+    const config = dbService.getBaseConfig();
+    
+    if (!config?.bot_token) {
+      return c.json(createErrorResponse('未配置 Bot Token'), 400);
     }
-    return c.json({
-      success: true,
-      message: `Bot 连接正常 (@${res.botUsername})`,
-      data: { botUsername: res.botUsername, botName: res.botName },
-    });
-  });
+    
+    const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+    const botInfo = await telegramService.getBotInfo();
+    
+    if (botInfo) {
+      return c.json(createSuccessResponse(botInfo));
+    } else {
+      return c.json(createErrorResponse('获取 Bot 信息失败'), 500);
+    }
+  } catch (error) {
+    return c.json(createErrorResponse(`获取 Bot 信息失败: ${error}`), 500);
+  }
+});
 
-  router.post('/setup-webhook', async (c) => {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ success: false, message: '请求格式错误' }, 400);
+// 发送测试消息
+telegramRoutes.post('/test-message', async (c) => {
+  try {
+    const body = await c.req.json();
+    const { message } = body;
+    
+    if (!message) {
+      return c.json(createErrorResponse('请提供测试消息内容'), 400);
     }
-    const payload = body as { bot_token?: string; webhook_url?: string };
-    const tokenInput = payload.bot_token?.trim() || db.getBaseConfig()?.bot_token || '';
-    const parsed = telegramTokenSchema.safeParse({
-      bot_token: tokenInput,
-      webhook_url: payload.webhook_url,
-    });
-    if (!parsed.success || !parsed.data.webhook_url) {
-      return c.json(
-        { success: false, message: parsed.success ? '请填写有效的 Webhook URL' : formatZodError(parsed.error) },
-        400
-      );
+    
+    const dbService = c.get('dbService');
+    const config = dbService.getBaseConfig();
+    
+    if (!config?.bot_token || !config?.chat_id) {
+      return c.json(createErrorResponse('未配置 Bot Token 或 Chat ID'), 400);
     }
-
-    const res = await telegram.configureWebhook(parsed.data.bot_token, parsed.data.webhook_url);
-    if (!res.ok) {
-      return c.json({ success: false, message: res.message }, 400);
+    
+    const telegramService = new TelegramWebhookService(dbService, config.bot_token);
+    const success = await telegramService.sendMessage(config.chat_id, message);
+    
+    if (success) {
+      return c.json(createSuccessResponse(null, '测试消息发送成功'));
+    } else {
+      return c.json(createErrorResponse('测试消息发送失败'), 500);
     }
-    return c.json({ success: true, message: res.message });
-  });
-
-  router.post('/setup-polling', async (c) => {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      body = {};
-    }
-    const tokenInput = (body as { bot_token?: string })?.bot_token?.trim() || db.getBaseConfig()?.bot_token || '';
-    const parsed = telegramTokenSchema.safeParse({ bot_token: tokenInput });
-    if (!parsed.success) {
-      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
-    }
-
-    const res = await telegram.configurePolling(parsed.data.bot_token);
-    if (!res.ok) {
-      return c.json({ success: false, message: res.message }, 400);
-    }
-    return c.json({ success: true, message: res.message });
-  });
-
-  router.post('/disable', async (c) => {
-    await telegram.disableTelegram();
-    return c.json({ success: true, message: 'Telegram Bot 已停用' });
-  });
-
-  router.post('/test-push', async (c) => {
-    const cfg = db.getBaseConfig();
-    if (!cfg?.bot_token || !cfg?.chat_id) {
-      return c.json({ success: false, message: '请先填写并保存 Bot Token 与 Chat ID' }, 400);
-    }
-    const res = await telegram.sendMessage(
-      cfg.bot_token,
-      cfg.chat_id,
-      `<b>SeekFeed 测试推送</b>\n通道连通正常 · 当前模式：<code>${cfg.telegram_mode}</code>`
-    );
-    if (!res.ok) {
-      return c.json({ success: false, message: res.error || '测试消息发送失败' }, 400);
-    }
-    return c.json({ success: true, message: '测试消息已发送至 Telegram' });
-  });
-
-  return router;
-}
+  } catch (error) {
+    return c.json(createErrorResponse(`发送测试消息失败: ${error}`), 500);
+  }
+});
