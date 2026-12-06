@@ -1,366 +1,242 @@
-import { getClientInfo } from '../utils/clientInfo';
-import { z } from 'zod';
-import * as bcrypt from 'bcryptjs';
-import { Hono } from 'hono'
-import { AuthService } from '../services/auth'
-import { DatabaseService } from '../services/database'
-import type { SessionData } from '../types'
-import { requireSession } from '../middleware/session';
-import { sessionManagementId } from '../services/session';
-import { bodyLimit } from 'hono/body-limit';
-import { isAccountAvatar } from '../utils/avatar';
+import { Hono } from 'hono';
+import {
+  clearSessionCookie,
+  extractSessionToken,
+  requireAuthMiddleware,
+  resolveRequestClientInfo,
+  sanitizeAvatarDataUrl,
+  setSessionCookie,
+  buildAvatarPublicUrl,
+  type AuthService,
+} from '../core/auth';
+import { DEFAULT_SESSION_EXPIRY_HOURS } from '../core/config';
+import type { SeekFeedDB } from '../core/db';
+import type { AppVariables } from '../core/types';
+import {
+  avatarUploadSchema,
+  formatZodError,
+  initSchema,
+  loginSchema,
+  updateCredentialsSchema,
+  updateSessionExpirySchema,
+} from '../core/validation';
 
-type Bindings = {
-  ENVIRONMENT: string
-}
+export function createAuthRoutes(db: SeekFeedDB, auth: AuthService): Hono<{ Variables: AppVariables }> {
+  const router = new Hono<{ Variables: AppVariables }>();
 
-type Variables = {
-  dbService: DatabaseService
-  authService: AuthService
-  sessionData: SessionData
-}
-
-export const authRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-
-authRoutes.use('*', async (c, next) => {
-    c.header('Cache-Control', 'no-store');
-    await next();
-});
-
-authRoutes.use('/sessions', requireSession);
-authRoutes.use('/sessions/*', requireSession);
-authRoutes.use('/logout-all', requireSession);
-
-// 检查初始化状态
-authRoutes.get('/check-init', async (c) => {
-  try {
-    const authService = c.get('authService')
-    const result = await authService.checkInitialization()
-    
+  router.get('/status', (c) => {
+    const user = c.get('user');
     return c.json({
       success: true,
-      data: result
-    })
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `检查初始化状态失败: ${error}`
-    }, 500)
-  }
-})
+      initialized: db.isInitialized(),
+      authenticated: Boolean(user),
+      user: user
+        ? {
+            username: user.username,
+            avatarUrl: buildAvatarPublicUrl(user.avatar),
+            expiresAt: user.expiresAt,
+          }
+        : null,
+    });
+  });
 
-// 用户注册（初始化）
-authRoutes.post('/register', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { username, password, confirmPassword } = body
-    
-    if (!username || !password || !confirmPassword) {
-      return c.json({
-        success: false,
-        message: '请填写所有必填字段'
-      }, 400)
+  router.post('/init', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, message: '请求格式错误' }, 400);
     }
-    
-    const authService = c.get('authService')
-    const { ipAddress, userAgent } = getClientInfo(c)
-    
-    const result = await authService.register({
-      username,
-      password,
-      confirmPassword
-    }, ipAddress, userAgent)
-    
-    if (result.success) {
-      return c.json({
-        success: true,
-        message: result.message,
-        sessionId: result.sessionId,
-        user: result.user
-      })
-    } else {
-      return c.json(result, 400)
-    }
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `注册失败: ${error}`
-    }, 500)
-  }
-})
 
-// 用户登录
-authRoutes.post('/login', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { username, password } = body
-    
-    if (!username || !password) {
-      return c.json({
-        success: false,
-        message: '请填写用户名和密码'
-      }, 400)
+    const parsed = initSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
     }
-    
-    const authService = c.get('authService')
-    const { ipAddress, userAgent } = getClientInfo(c)
-    
-    const result = await authService.login({
-      username,
-      password
-    }, ipAddress, userAgent)
-    
-    if (result.success) {
-      return c.json({
-        success: true,
-        message: result.message,
-        sessionId: result.sessionId,
-        user: result.user
-      })
-    } else {
-      return c.json(result, 401)
-    }
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `登录失败: ${error}`
-    }, 500)
-  }
-})
 
-// 验证session
-authRoutes.post('/verify', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { sessionId } = body
-    
-    if (!sessionId) {
-      return c.json({
-        success: false,
-        message: '请提供sessionId'
-      }, 400)
+    const result = await auth.initializeSystem(parsed.data.username, parsed.data.password);
+    if (!result.success || !result.sessionId) {
+      return c.json({ success: false, message: result.message }, 400);
     }
-    
-    const authService = c.get('authService')
-    const { ipAddress } = getClientInfo(c)
-    
-    const result = await authService.verifySession(sessionId, ipAddress)
-    
-    return c.json({
-      success: result.valid,
-      message: result.message || (result.valid ? 'Session有效' : 'Session无效'),
-      data: result.sessionData || result.payload
-    })
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `验证失败: ${error}`
-    }, 500)
-  }
-})
 
-// 刷新session
-authRoutes.post('/refresh', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { sessionId } = body
-    
-    if (!sessionId) {
-      return c.json({
-        success: false,
-        message: '请提供sessionId'
-      }, 400)
-    }
-    
-    const authService = c.get('authService')
-    const result = await authService.refreshSession(sessionId)
-    
-    if (result.success) {
-      return c.json({
-        success: true,
-        message: result.message,
-        sessionId: result.sessionId,
-        user: result.user
-      })
-    } else {
-      return c.json(result, 401)
-    }
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `刷新session失败: ${error}`
-    }, 500)
-  }
-})
-
-// 登出
-authRoutes.post('/logout', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { sessionId } = body
-    
-    if (!sessionId) {
-      return c.json({
-        success: false,
-        message: '请提供sessionId'
-      }, 400)
-    }
-    
-    const authService = c.get('authService')
-    const result = await authService.logout(sessionId)
-    
-    return c.json(result)
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `登出失败: ${error}`
-    }, 500)
-  }
-})
-
-// 登出所有设备
-authRoutes.post('/logout-all', async (c) => {
-  try {
-    const authService = c.get('authService')
-    const result = await authService.logoutAllDevices(c.get('sessionData').userId)
-    
-    return c.json(result)
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `登出所有设备失败: ${error}`
-    }, 500)
-  }
-})
-
-// 获取活跃session列表
-authRoutes.get('/sessions', async (c) => {
-  try {
-    const authService = c.get('authService')
-    const currentSession = c.get('sessionData')
-    const sessions = authService.getUserSessions(currentSession.userId).map(({ sessionId, ...session }) => ({
-      ...session,
-      id: sessionManagementId(sessionId),
-      current: sessionId === currentSession.sessionId
-    }))
-    
+    const client = resolveRequestClientInfo(c);
+    setSessionCookie(c, result.sessionId, DEFAULT_SESSION_EXPIRY_HOURS * 3600, client.isHttps);
     return c.json({
       success: true,
-      data: sessions
-    })
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `获取session列表失败: ${error}`
-    }, 500)
-  }
-})
+      message: result.message,
+      sessionId: result.sessionId,
+      user: {
+        username: parsed.data.username.trim(),
+        avatarUrl: null,
+      },
+    });
+  });
 
-authRoutes.delete('/sessions/:id', async c => {
-    const id = c.req.param('id');
-    if (!/^[a-f0-9]{64}$/.test(id)) return c.json({ success: false, message: '设备标识无效。' }, 400);
-    const current = c.get('sessionData');
-    const authService = c.get('authService');
-    const target = authService.getUserSessions(current.userId).find(session => sessionManagementId(session.sessionId) === id);
-    if (!target) return c.json({ success: false, message: '该设备已退出或登录已过期。' }, 404);
-    const result = await authService.logout(target.sessionId);
-    if (!result.success) return c.json({ success: false, message: '退出失败，请重试。' }, 500);
-    return c.json({ success: true, message: '该设备已退出。', data: { current: target.sessionId === current.sessionId } });
-});
-
-// 初始化系统（与注册相同的逻辑，但使用不同的端点）
-authRoutes.post('/init', async (c) => {
-  try {
-    const body = await c.req.json()
-    const { username, password, confirmPassword } = body
-    
-    if (!username || !password || !confirmPassword) {
-      return c.json({
-        success: false,
-        message: '请填写所有必填字段'
-      }, 400)
+  router.post('/login', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, message: '请求格式错误' }, 400);
     }
-    
-    const authService = c.get('authService')
-    const { ipAddress, userAgent } = getClientInfo(c)
-    
-    const result = await authService.register({
-      username,
-      password,
-      confirmPassword
-    }, ipAddress, userAgent)
-    
-    if (result.success) {
-      return c.json({
-        success: true,
-        message: result.message,
-        data: {
-          sessionId: result.sessionId,
-          user: result.user
-        }
-      })
-    } else {
-      return c.json(result, 400)
+
+    const parsed = loginSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
     }
-  } catch (error) {
-    return c.json({
-      success: false,
-      message: `初始化失败: ${error}`
-    }, 500)
-  }
-})
 
+    const client = resolveRequestClientInfo(c);
+    const result = await auth.login(parsed.data.username, parsed.data.password, {
+      ip: client.ip,
+      userAgent: client.userAgent,
+    });
 
-// Account changes require the current password and revoke every existing session.
-for (const path of ['/account', '/preferences', '/avatar']) authRoutes.use(path, requireSession);
+    if (!result.success || !result.sessionId) {
+      return c.json({ success: false, message: result.message }, result.statusCode || 401);
+    }
 
-authRoutes.get('/account', c => {
-    const config = c.get('dbService').getBaseConfig();
-    return c.json({ success: true, data: { username: config?.username, session_expiry_hours: config?.session_expiry_hours || 168, avatar: config?.avatar || null } });
-});
-
-authRoutes.put('/avatar', bodyLimit({
-    maxSize: 412000,
-    onError: c => c.json({ success: false, message: '头像文件过大，请重新选择图片。' }, 413),
-}), async c => {
-    const raw = await c.req.text();
-    if (Buffer.byteLength(raw) > 412000) return c.json({ success: false, message: '头像文件过大，请重新选择图片。' }, 413);
-    let body;
-    try { body = JSON.parse(raw); } catch { body = null; }
-    if (!body || !isAccountAvatar(body.avatar)) return c.json({ success: false, message: '请选择图片，通过头像上传入口重新上传。' }, 400);
-    c.get('dbService').updateBaseConfig({ avatar: body.avatar });
-    return c.json({ success: true, message: '头像已更新。', data: { avatar: body.avatar } });
-});
-
-authRoutes.delete('/avatar', c => {
-    c.get('dbService').updateBaseConfig({ avatar: null });
-    return c.json({ success: true, message: '已恢复默认头像。', data: { avatar: null } });
-});
-
-const accountSchema = z.object({
-    username: z.string().trim().min(3).max(50),
-    currentPassword: z.string().min(1).max(50),
-    newPassword: z.union([z.literal(''), z.string().min(8).max(50)]).optional(),
-});
-authRoutes.put('/account', async c => {
-    const parsed = accountSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ success: false, message: '用户名需为 3–50 个字符，新密码需为 8–50 个字符。' }, 400);
-    const db = c.get('dbService');
     const config = db.getBaseConfig();
-    if (!config || !await bcrypt.compare(parsed.data.currentPassword, config.password)) {
-        return c.json({ success: false, message: '当前密码不正确。' }, 400);
-    }
-    const password = parsed.data.newPassword ? await bcrypt.hash(parsed.data.newPassword, 12) : config.password;
-    db.db.transaction(() => {
-        db.updateBaseConfig({ username: parsed.data.username, password });
-        db.db.query('DELETE FROM sessions').run();
-    })();
-    return c.json({ success: true, message: '账号信息已保存，请重新登录。' });
-});
+    const expiryHours = config?.session_expiry_hours || DEFAULT_SESSION_EXPIRY_HOURS;
+    setSessionCookie(c, result.sessionId, expiryHours * 3600, client.isHttps);
 
-authRoutes.put('/preferences', async c => {
-    const parsed = z.object({ session_expiry_hours: z.union([z.literal(1), z.literal(24), z.literal(168), z.literal(720)]) }).strict().safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ success: false, message: '请选择 1 小时、1 天、7 天或 30 天。' }, 400);
-    c.get('dbService').updateBaseConfig(parsed.data);
-    return c.json({ success: true, message: '登录有效期已保存，对新登录的会话生效。' });
-});
+    return c.json({
+      success: true,
+      message: result.message,
+      sessionId: result.sessionId,
+      user: {
+        username: config?.username || parsed.data.username.trim(),
+        avatarUrl: buildAvatarPublicUrl(config?.avatar),
+      },
+    });
+  });
+
+  router.post('/logout', (c) => {
+    const token = extractSessionToken(c);
+    if (token) {
+      db.deleteSession(token);
+    }
+    const client = resolveRequestClientInfo(c);
+    clearSessionCookie(c, client.isHttps);
+    return c.json({ success: true, message: '已退出登录' });
+  });
+
+  router.get('/avatar', (c) => {
+    const config = db.getBaseConfig();
+    const dataUrl = sanitizeAvatarDataUrl(config?.avatar);
+    if (!dataUrl) {
+      return c.json({ success: false, message: '未设置头像' }, 404);
+    }
+    const commaIdx = dataUrl.indexOf(',');
+    const meta = dataUrl.slice(5, commaIdx);
+    const mimeType = meta.split(';')[0] || 'image/png';
+    const buffer = Buffer.from(dataUrl.slice(commaIdx + 1), 'base64');
+    return new Response(buffer, {
+      status: 200,
+      headers: {
+        'Content-Type': mimeType,
+        'Cache-Control': 'public, max-age=86400',
+      },
+    });
+  });
+
+  router.post('/avatar', requireAuthMiddleware(), async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, message: '请求格式错误' }, 400);
+    }
+    const parsed = avatarUploadSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
+    }
+
+    if (parsed.data.avatar === null || parsed.data.avatar === '') {
+      db.updateBaseConfig({ avatar: null });
+      return c.json({ success: true, message: '已恢复默认头像', avatarUrl: null });
+    }
+
+    const clean = sanitizeAvatarDataUrl(parsed.data.avatar);
+    if (!clean) {
+      return c.json({ success: false, message: '头像图片格式不支持或超出大小限制 (最大 1MB)' }, 400);
+    }
+
+    db.updateBaseConfig({ avatar: clean });
+    return c.json({
+      success: true,
+      message: '头像已更新',
+      avatarUrl: buildAvatarPublicUrl(clean),
+    });
+  });
+
+  router.put('/credentials', requireAuthMiddleware(), async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, message: '请求格式错误' }, 400);
+    }
+    const parsed = updateCredentialsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
+    }
+
+    const config = db.getBaseConfig();
+    if (!config) {
+      return c.json({ success: false, message: '系统尚未初始化' }, 400);
+    }
+
+    const validCurrent = await auth.verifyPassword(parsed.data.currentPassword, config.password);
+    if (!validCurrent) {
+      return c.json({ success: false, message: '当前密码验证失败' }, 401);
+    }
+
+    const patch: { username?: string; password?: string } = {};
+    if (parsed.data.newUsername) patch.username = parsed.data.newUsername;
+    if (parsed.data.newPassword) patch.password = await auth.hashPassword(parsed.data.newPassword);
+
+    const updated = db.updateBaseConfig(patch);
+    const currentUser = c.get('user');
+    if (parsed.data.newPassword && currentUser) {
+      db.deleteOtherSessions(currentUser.sessionId);
+    }
+    return c.json({
+      success: true,
+      message: '账户安全信息已更新',
+      user: {
+        username: updated?.username || config.username,
+        avatarUrl: buildAvatarPublicUrl(updated?.avatar),
+      },
+    });
+  });
+
+  router.get('/session-config', requireAuthMiddleware(), (c) => {
+    const config = db.getBaseConfig();
+    return c.json({
+      success: true,
+      data: {
+        sessionExpiryHours: config?.session_expiry_hours || DEFAULT_SESSION_EXPIRY_HOURS,
+      },
+    });
+  });
+
+  router.put('/session-config', requireAuthMiddleware(), async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ success: false, message: '请求格式错误' }, 400);
+    }
+    const parsed = updateSessionExpirySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ success: false, message: formatZodError(parsed.error) }, 400);
+    }
+    db.updateBaseConfig({ session_expiry_hours: parsed.data.sessionExpiryHours });
+    return c.json({
+      success: true,
+      message: '会话有效期已保存',
+      data: { sessionExpiryHours: parsed.data.sessionExpiryHours },
+    });
+  });
+
+  return router;
+}

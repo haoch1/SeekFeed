@@ -1,4 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-    <rect x="1" y="1" width="62" height="62" rx="15" fill="#0066cc" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
-    <path d="M44 18H28a7 7 0 0 0 0 14h8a7 7 0 0 1 0 14H20" fill="none" stroke="#ffffff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="stripeBlurple" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6B63FF"/>
+      <stop offset="55%" stop-color="#635BFF"/>
+      <stop offset="100%" stop-color="#483EE4"/>
+    </linearGradient>
+    <linearGradient id="stripeRim" x1="512" y1="32" x2="512" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#stripeBlurple)"/>
+  <rect x="40" y="40" width="944" height="944" rx="216" stroke="url(#stripeRim)" stroke-width="16"/>
+  <path d="M640 288H404C334 288 282 338 282 398C282 458 334 508 404 508H620C690 508 742 558 742 618C742 678 690 736 620 736H384" stroke="#FFFFFF" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -1,20 +1,10 @@
-#!/usr/bin/env bun
-import { DatabaseMigrator } from './migrate';
+import { getDatabasePath, getMigrationsDir } from '../core/config';
+import { logger } from '../core/logger';
+import { openAndMigrateDatabase } from './migrate';
 
-// 运行数据库迁移
-async function runMigrations() {
-  const migrator = new DatabaseMigrator();
-  try {
-    await migrator.runMigrations();
-    migrator.close();
-    console.log('迁移完成，程序退出');
-    process.exit(0);
-  } catch (error) {
-    console.error('迁移失败:', error);
-    migrator.close();
-    process.exit(1);
-  }
-}
+const dbPath = getDatabasePath();
+const migrationsDir = getMigrationsDir();
 
-// 执行迁移
-runMigrations();
+const db = openAndMigrateDatabase(dbPath, migrationsDir);
+db.close();
+logger.info(`数据库迁移完成: ${dbPath}`);

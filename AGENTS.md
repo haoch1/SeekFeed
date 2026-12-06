@@ -1,128 +1,34 @@
-# AGENTS.md
+# SeekFeed 仓库开发规范
 
-## Overview
+## 架构概览（v2）
 
-SeekFeed Docker is a Bun + Hono.js + SQLite RSS monitoring and Telegram push notification system for the NodeSeek community forum. Single fullstack application (not a monorepo).
+- **依赖极简原则**：生产依赖仅限 `hono` 与 `zod`。密码哈希统一使用 `Bun.password`，Telegram Bot API 与 RSS 请求统一使用原生 `fetch`，不得再引入体量庞大的纯 JS 加密或 Bot SDK 依赖。
+- **核心模块 (`src/core/`)**：
+  - `db.ts`：`SeekFeedDB` 数据访问层、版本号 O(1) 内存缓存、会话写入节流与旧库兼容逻辑。
+  - `auth.ts`：管理员初始化、登录限流、`seekfeed_session` Cookie / Bearer 鉴权、头像 data URL 白名单校验与 Webhook HMAC-SHA256 验签。
+  - `rss.ts` / `matcher.ts` / `scheduler.ts`：条件 `304` RSS 拉取解析、预编译规则匹配器、多订阅轮询公平推送队列与非重叠退避调度器。
+  - `analytics.ts`：单遍游标聚合分析（趋势、版块占比、7×24 热力图、关键词时段诊断）并强制隔离访客隐私字段。
+  - `telegram.ts`：推送去重（含 `{ force }` 手动重推）、Webhook / 长轮询切换与 `/start` 等交互命令路由。
+- **路由层 (`src/routes/`)**：`auth.ts`、`api.ts`、`telegram.ts`、`pages.tsx`。
+- **静态前端 (`public/`)**：`app.css`、`charts.js`、`app.js`、`sw.js`、`manifest.json`、`favicon.svg` 及 `icons/*`（Stripe Dashboard Sail UI 风格）。
 
-## Runtime
+## 数据与兼容硬性约束
 
-- **Bun** is the required runtime (not Node.js). All scripts use `bun run`.
-- Bun must be installed separately: `curl -fsSL https://bun.sh/install | bash`
-- Ensure `~/.bun/bin` is on PATH after installation.
+1. **严禁破坏既有数据库兼容**：不得删除或改写 `src/database/migrations/001`–`019` 的既有 SQL，所有新表结构或索引变更必须以递增编号的幂等迁移文件追加。
+2. **访客隐私隔离不可退化**：未登录状态下，`/api/posts`、`/api/stats`、`/api/stats/analytics` 不得泄露 `push_status`、`sub_id`、`push_date`、`match_dismissed`、`bot_token`、`chat_id` 或订阅规则明细，私有筛选参数必须返回 `401`。
 
-## Build/Lint/Test Commands
+## 必跑验证清单
 
-| Command | Purpose |
-|---------|---------|
-| `bun install` | Install dependencies (use Bun, not npm) |
-| `bun run dev` | Start dev server with hot reload on port 3010 |
-| `bun run build` | Build for production to `dist/` |
-| `bun run start` | Run production build |
-| `bun run db:migrate` | Run database migrations (idempotent) |
-| `bun run db:reset` | Reset database (destructive) |
-| `bun test` | Run all tests |
-| `bun test src/utils/basic.test.ts` | Run single test file |
+任何代码改动合并前，以下四项命令均须在仓库根目录通过且退出码为 `0`：
 
-## Code Style Guidelines
-
-### Imports
-- Use ES modules (`"type": "module"` in package.json)
-- Import order: 1) External deps, 2) Internal modules, 3) Types
-- Use `import type { Foo } from '...'` for type-only imports
-- Example: `import { Hono } from 'hono';` then `import { DatabaseService } from '../services/database';`
-
-### Formatting
-- No linter configured - rely on Bun/TypeScript toolchain
-- Use 4 spaces for indentation
-- Semicolons required
-- Trailing commas in multi-line objects/arrays
-
-### Types & Naming
-- Use PascalCase for: interfaces, types, classes, enums
-- Use camelCase for: variables, functions, methods, properties
-- Use UPPER_SNAKE_CASE for: constants, environment variables
-- Prefix interfaces with nothing (e.g., `Post`, `BaseConfig`)
-- Suffix types with nothing (e.g., `ApiResponse<T>`)
-
-### Error Handling
-- Use try/catch with specific error messages
-- Always log errors with `logger.error('context:', error)`
-- Return structured error responses via `createErrorResponse(message)`
-- Use Zod for input validation with `createValidationMiddleware(schema)`
-
-### API Patterns
-- Use Hono router with typed context variables
-- Middleware pattern for auth: `sessionMiddleware`
-- Response helpers: `createSuccessResponse(data, message?)`, `createErrorResponse(message)`
-- HTTP status codes: 200 success, 201 created, 400 bad request, 401 unauthorized, 404 not found, 500 server error
-
-### Database
-- SQLite via `bun:sqlite`
-- Use `DatabaseService` class with query caching (60s TTL)
-- Transactions for batch operations
-- Clear cache with `clearCacheByPattern()` after mutations
-
-### Logging
-- Use `logger` utility with category methods:
-  - `logger.info()`, `logger.warn()`, `logger.error()`, `logger.debug()`
-  - `logger.rss()`, `logger.telegram()`, `logger.db()`, `logger.match()`
-  - `logger.server()`, `logger.scheduler()`
-- Set `LOG_LEVEL=debug` for verbose output
-
-### Testing
-- Use `bun:test` (Bun's built-in test runner)
-- Import: `import { describe, it, expect } from 'bun:test'`
-- Place tests alongside source files: `*.test.ts`
-
-## Project Structure
-
-```
-src/
-├── config/          # Configuration (env, database, server)
-├── database/        # Migration scripts
-├── routes/          # Hono API routes
-├── services/        # Business logic (database, rss, telegram, auth, etc.)
-├── components/      # Hono server-rendered JSX components
-├── types/           # TypeScript type definitions
-└── utils/           # Utilities (logger, validation, helpers)
+```bash
+bun install --frozen-lockfile
+bun test
+bun run build
+bun run scripts/verify-bundle.ts
 ```
 
-## Key Files
+## Git 与分支规范
 
-- `src/seekfeed.ts` - Entry point, starts HTTP server and scheduler
-- `src/index.ts` - App initialization
-- `src/types/index.ts` - All TypeScript interfaces
-- `src/utils/logger.ts` - Structured logging utility
-- `src/utils/validation.ts` - Zod schemas and validation middleware
-- `src/utils/helpers.ts` - Response helpers
-
-## Environment Variables
-
-Key variables in `.env`:
-- `PORT=3010` - Server port
-- `HOST=0.0.0.0` - Bind address
-- `DATABASE_PATH=./data/seekfeed.db` - SQLite location
-- `RSS_URL=https://rss.nodeseek.com/` - RSS source
-- `TELEGRAM_BOT_TOKEN` - Optional bot token
-- `LOG_LEVEL=info` - Logging verbosity
-
-## Development Workflow
-
-1. `bun install` - Install deps
-2. `bun run db:migrate` - Setup database (idempotent)
-3. `bun run dev` - Start dev server
-4. Create admin account via UI or `POST /auth/register`
-5. Access app at http://localhost:3010
-
-## Caveats
-
-- Keep the entire frontend and backend lightweight: native server-rendered Hono pages, vanilla JavaScript/SVG, bounded SQLite queries/caches, and visibility-aware polling. Do not add a heavyweight client framework, a background browser, overlapping jobs, or unbounded caches for routine features.
-- Hot ranking is retired from main and archived on `codex/archive-hot-ranking`. Do not re-enable collectors, browser services or HOT_* settings without an explicit request. Migration 018 intentionally purges hot data and collected identities while preserving RSS/account/subscription/delivery records. Migration 019 removes the unused identity table and its frontend/backend consumers. Only tiny retired-URL/callback responses and migration compatibility remain. Legacy migration SQL is retained for upgrade compatibility; never replay it by deleting migration history.
-
-- Production images contain standalone bundles, static assets and migration SQL only. Keep dependencies and source tooling in the builder; run `bun run scripts/verify-bundle.ts` after building to verify operation without node_modules.
-- Always use `bun install` (not npm) - bun.lock is authoritative
-- Database is SQLite at `./data/seekfeed.db`
-- Restart dev server after `bun install` (hot reload doesn't catch new deps)
-- RSS uses a non-overlapping scheduler; interval is read from database configuration
-- Telegram Bot Token is optional for basic dev usage
-- No ESLint/Biome - Bun build validates transpilation, not full TypeScript types
+- 本仓库默认分支为 `main`，提交信息遵循 **Conventional Commits** 并以**中文描述为主**（例如 `feat: 新增关键词时段诊断图表`、`refactor: 精简后端核心与 SQLite 索引`）。
+- 禁止修改 `.github/workflows/docker-build.yml` 与历史归档分支 `codex/archive-hot-ranking`。

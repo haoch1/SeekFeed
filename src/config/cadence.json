@@ -1,6 +1,0 @@
-{
-  "rssIntervalSeconds": 30,
-  "feedRefreshMs": 15000,
-  "analyticsRefreshMs": 60000,
-  "keywordRefreshMs": 60000
-}
