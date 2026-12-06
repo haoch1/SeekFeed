@@ -549,7 +549,6 @@
               <img src="/icons/seekfeed.svg" class="brand-logo" alt="SeekFeed" />
               <span class="brand-name">SeekFeed</span>
             </a>
-            <span class="brand-ver">v2</span>
           </div>
           <nav class="sidebar-nav">
             <div>

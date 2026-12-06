@@ -1,13 +1,13 @@
-const CACHE_NAME = 'seekfeed-v2.0.1';
+const CACHE_NAME = 'seekfeed-v2.0.2';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/favicon.svg',
   '/icons/seekfeed.svg',
   '/icons/seekfeed-192.png',
   '/icons/seekfeed-512.png',
-  '/app.css?v=2.0.1',
-  '/charts.js?v=2.0.1',
-  '/app.js?v=2.0.1',
+  '/app.css?v=2.0.2',
+  '/charts.js?v=2.0.2',
+  '/app.js?v=2.0.2',
 ];
 
 self.addEventListener('install', (event) => {

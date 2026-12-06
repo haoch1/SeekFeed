@@ -202,6 +202,10 @@ button {
   background: var(--bg-app);
 }
 
+.ssr-feed {
+  display: none;
+}
+
 .boot-mark {
   width: 44px;
   height: 44px;
@@ -264,15 +268,6 @@ button {
   font-weight: 700;
   letter-spacing: -0.015em;
   color: var(--text-primary);
-}
-
-.brand-ver {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-soft);
-  padding: 1px 7px;
-  border-radius: var(--radius-full);
 }
 
 .sidebar-nav {
