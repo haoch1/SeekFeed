@@ -23,24 +23,29 @@ export class CollectionInsights {
     }
 
     sync(posts: ParsedPost[], hasSubscriptions: boolean) {
+        if (posts.length === 0) return { new: 0, updated: 0, skipped: 0 };
+        const selectStmt = this.db.query('SELECT title,memo,category,creator FROM posts WHERE post_id=?');
+        const insertStmt = this.db.query('INSERT INTO posts(post_id,title,memo,category,creator,pub_date,push_status) VALUES(?,?,?,?,?,?,?)');
+        const updateStmt = this.db.query(`UPDATE posts SET title=?,memo=?,category=?,creator=?,
+            push_status=CASE WHEN push_status=2 AND match_dismissed=0 AND ? THEN 0 ELSE push_status END
+            WHERE post_id=?`);
+        const initialPushStatus = hasSubscriptions ? 0 : 2;
+        const requeueFlag = Number(hasSubscriptions);
         return this.db.transaction(() => {
             let inserted = 0, updated = 0;
             const seen = new Set<number>();
             for (const post of posts) {
                 if (seen.has(post.post_id)) continue;
                 seen.add(post.post_id);
-                const old = this.db.query('SELECT title,memo,category,creator FROM posts WHERE post_id=?').get(post.post_id) as PostContent | null;
+                const old = selectStmt.get(post.post_id) as PostContent | null;
                 const changed = old && (old.title !== post.title || old.memo !== post.memo
                     || old.category !== post.category || old.creator !== post.creator);
                 if (!old) {
-                    this.db.query(`INSERT INTO posts(post_id,title,memo,category,creator,pub_date,push_status) VALUES(?,?,?,?,?,?,?)`)
-                        .run(post.post_id, post.title, post.memo, post.category, post.creator, post.pub_date, hasSubscriptions ? 0 : 2);
+                    insertStmt.run(post.post_id, post.title, post.memo, post.category, post.creator, post.pub_date, initialPushStatus);
                     inserted++;
                 } else if (changed) {
                     // Preserve publication time, sent/queued state and dismissed matches.
-                    this.db.query(`UPDATE posts SET title=?,memo=?,category=?,creator=?,
-                        push_status=CASE WHEN push_status=2 AND match_dismissed=0 AND ? THEN 0 ELSE push_status END
-                        WHERE post_id=?`).run(post.title, post.memo, post.category, post.creator, Number(hasSubscriptions), post.post_id);
+                    updateStmt.run(post.title, post.memo, post.category, post.creator, requeueFlag, post.post_id);
                     updated++;
                 }
             }

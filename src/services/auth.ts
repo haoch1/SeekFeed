@@ -1,7 +1,6 @@
 import { DatabaseService } from './database';
 import { SessionService } from './session';
 import { getEnvConfig } from '../config/env';
-import * as bcrypt from 'bcryptjs';
 import type { BaseConfig, SessionData, AuthVerification } from '../types';
 import { logger } from '../utils/logger';
 
@@ -77,18 +76,22 @@ export class AuthService {
   }
 
   /**
-   * 哈希密码
+   * 哈希密码（使用 Bun 原生 bcrypt，兼容生产库既有 $2a$/$2b$ 哈希）
    */
-  private async hashPassword(password: string): Promise<string> {
-    const saltRounds = 12;
-    return await bcrypt.hash(password, saltRounds);
+  async hashPassword(password: string): Promise<string> {
+    return await Bun.password.hash(password, { algorithm: 'bcrypt', cost: 10 });
   }
 
   /**
-   * 验证密码
+   * 验证密码（原生支持既有 $2a$/$2b$ bcrypt 哈希）
    */
-  private async verifyPassword(password: string, hashedPassword: string): Promise<boolean> {
-    return await bcrypt.compare(password, hashedPassword);
+  async verifyPassword(password: string, hashedPassword: string): Promise<boolean> {
+    if (!hashedPassword) return false;
+    try {
+      return await Bun.password.verify(password, hashedPassword);
+    } catch {
+      return false;
+    }
   }
 
   /**

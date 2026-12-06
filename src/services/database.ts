@@ -74,16 +74,26 @@ export class DatabaseService {
   }
 
   private clearCacheByPattern(pattern: string): void {
+    const normalized = pattern.toLowerCase();
     // All post-derived counters and charts must change together after a write.
-    const postWrite = ['posts', 'stats'].includes(pattern.toLowerCase());
+    const postWrite = normalized === 'posts' || normalized === 'stats';
     const keysToDelete: string[] = [];
     this.queryCache.forEach((_, key) => {
-      if (key.toLowerCase().includes(pattern.toLowerCase()) ||
-          (postWrite && !key.startsWith('getBaseConfig:') && !key.startsWith('getAllKeywordSubs:'))) {
+      if (key.toLowerCase().includes(normalized) ||
+          (postWrite &&
+            !key.startsWith('getBaseConfig:') &&
+            !key.startsWith('getAllKeywordSubs:') &&
+            !key.startsWith('getSubscriptionsCount:'))) {
         keysToDelete.push(key);
       }
     });
     keysToDelete.forEach(key => this.queryCache.delete(key));
+  }
+
+  private getTodayUtcStart(): string {
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    return today.toISOString();
   }
 
   /**
@@ -147,7 +157,7 @@ export class DatabaseService {
     ) as BaseConfig;
     
     // 清理相关缓存
-    this.clearCacheByPattern('BaseConfig');
+    this.clearCacheByPattern('baseconfig');
     
     return result;
   }
@@ -229,7 +239,7 @@ export class DatabaseService {
     const result = stmt.get(...values) as BaseConfig | null;
 
     // 清理相关缓存
-    this.clearCacheByPattern('BaseConfig');
+    this.clearCacheByPattern('baseconfig');
 
     return result;
   }
@@ -256,7 +266,6 @@ export class DatabaseService {
 
     // 清除相关缓存
     this.clearCacheByPattern('posts');
-    this.clearCacheByPattern('Stats');
 
     return result;
   }
@@ -304,8 +313,9 @@ export class DatabaseService {
     const insertedCount = transaction(posts);
     
     // 清除相关缓存
-    this.clearCacheByPattern('posts');
-    this.clearCacheByPattern('Stats');
+    if (insertedCount > 0) {
+      this.clearCacheByPattern('posts');
+    }
     
     return insertedCount;
   }
@@ -320,15 +330,21 @@ export class DatabaseService {
       UPDATE posts SET match_dismissed = 1
       WHERE post_id = ? AND push_status IN (1, 3)
     `).run(postId);
-    if (result.changes) this.clearCacheByPattern('Posts');
+    if (result.changes) this.clearCacheByPattern('posts');
     return result.changes > 0;
   }
 
   getVisibleMatchedPostsCount(): number {
-    return (this.db.query(`
+    const cacheKey = this.getCacheKey('getVisibleMatchedPostsCount', []);
+    const cached = this.getFromCache<number>(cacheKey);
+    if (cached !== null) return cached;
+
+    const count = (this.db.query(`
       SELECT COUNT(*) AS count FROM posts
-      WHERE push_status IN (1, 3) AND match_dismissed = 0
+      WHERE match_dismissed = 0 AND push_status IN (1, 3)
     `).get() as { count: number }).count;
+    this.setCache(cacheKey, count, 30000);
+    return count;
   }
 
   /**
@@ -363,14 +379,13 @@ export class DatabaseService {
     `);
     
     stmt.run(pushStatus, subId || null, pushDate || null, postId);
-    this.clearCacheByPattern('Posts');
-    this.clearCacheByPattern('Stats');
+    this.clearCacheByPattern('posts');
   }
 
   getRecentPosts(limit: number = 10): Post[] {
     const stmt = this.db.query(`
       SELECT * FROM posts 
-      ORDER BY pub_date DESC 
+      ORDER BY julianday(pub_date) DESC, post_id DESC 
       LIMIT ?
     `);
     
@@ -380,8 +395,8 @@ export class DatabaseService {
   getUnpushedPosts(): Post[] {
     const stmt = this.db.query(`
       SELECT * FROM posts 
-      WHERE push_status IN (0, 1) AND match_dismissed = 0
-      ORDER BY pub_date ASC
+      WHERE match_dismissed = 0 AND push_status IN (0, 1)
+      ORDER BY julianday(pub_date) ASC, post_id ASC
     `);
     
     return stmt.all() as Post[];
@@ -465,7 +480,7 @@ export class DatabaseService {
       const ids: number[] = [];
       fuzzyTotal = 0;
       // Stream only searchable fields; preserve private filters before evaluating search.
-      const candidates = this.db.query(`SELECT p.post_id, p.title, p.creator FROM posts p ${whereClause} ORDER BY p.pub_date DESC, p.post_id DESC`);
+      const candidates = this.db.query(`SELECT p.post_id, p.title, p.creator FROM posts p ${whereClause} ORDER BY julianday(p.pub_date) DESC, p.post_id DESC`);
       for (const row of candidates.iterate(...params) as Iterable<Pick<Post, 'post_id' | 'title' | 'creator'>>) {
         if (!matches(row.title) && !matches(row.creator || '')) continue;
         if (fuzzyTotal >= offset && ids.length < limit) ids.push(row.post_id);
@@ -488,7 +503,7 @@ export class DatabaseService {
       FROM posts p
       LEFT JOIN keywords_sub ks ON p.sub_id = ks.id
       ${whereClause}
-      ORDER BY p.pub_date DESC, p.post_id DESC
+      ORDER BY julianday(p.pub_date) DESC, p.post_id DESC
       LIMIT ? OFFSET ?
     `);
     const posts = postsStmt.all(...params, limit, fuzzyTotal === undefined ? offset : 0) as Post[];
@@ -535,8 +550,7 @@ export class DatabaseService {
     });
     
     transaction(updates);
-    this.clearCacheByPattern('Posts');
-    this.clearCacheByPattern('Stats');
+    this.clearCacheByPattern('posts');
   }
 
   // 关键词订阅相关操作
@@ -558,8 +572,8 @@ export class DatabaseService {
     ) as KeywordSub;
 
     // 清理相关缓存
-    this.clearCacheByPattern('KeywordSubs');
-    this.clearCacheByPattern('Subscriptions');
+    this.clearCacheByPattern('keywordsubs');
+    this.clearCacheByPattern('subscriptions');
 
     return result;
   }
@@ -582,8 +596,8 @@ export class DatabaseService {
     const result = stmt.run(id);
     
     // 清理相关缓存
-    this.clearCacheByPattern('KeywordSubs');
-    this.clearCacheByPattern('Subscriptions');
+    this.clearCacheByPattern('keywordsubs');
+    this.clearCacheByPattern('subscriptions');
     
     return result.changes > 0;
   }
@@ -637,8 +651,8 @@ export class DatabaseService {
     `);
 
     const result = stmt.get(...values) as KeywordSub | null;
-    this.clearCacheByPattern('KeywordSubs');
-    this.clearCacheByPattern('Subscriptions');
+    this.clearCacheByPattern('keywordsubs');
+    this.clearCacheByPattern('subscriptions');
     return result;
   }
 
@@ -699,15 +713,63 @@ export class DatabaseService {
     return count;
   }
 
-  getTodayPostsCount(): number {
-    const cacheKey = this.getCacheKey('getTodayPostsCount', []);
-    const cached = this.getFromCache<number>(cacheKey);
+  /**
+   * 单次覆盖索引聚合统计帖子状态分布，避免多次重复 COUNT 扫描
+   */
+  getPostStatusCounts(): {
+    total: number;
+    pending: number;
+    matchedNotPushed: number;
+    skipped: number;
+    pushed: number;
+    visibleMatched: number;
+  } {
+    const cacheKey = this.getCacheKey('getPostStatusCounts', []);
+    const cached = this.getFromCache<{
+      total: number;
+      pending: number;
+      matchedNotPushed: number;
+      skipped: number;
+      pushed: number;
+      visibleMatched: number;
+    }>(cacheKey);
     if (cached !== null) return cached;
 
-    // 从当天 0 点（UTC）开始
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
-    const todayStart = today.toISOString().replace('T', ' ').substring(0, 19);
+    const rows = this.db.query(`
+      SELECT push_status, match_dismissed, COUNT(*) AS count
+      FROM posts
+      GROUP BY match_dismissed, push_status
+    `).all() as Array<{ push_status: number; match_dismissed: number; count: number }>;
+
+    const counts = {
+      total: 0,
+      pending: 0,
+      matchedNotPushed: 0,
+      skipped: 0,
+      pushed: 0,
+      visibleMatched: 0,
+    };
+
+    for (const row of rows) {
+      counts.total += row.count;
+      if (row.push_status === 0) counts.pending += row.count;
+      else if (row.push_status === 1) counts.matchedNotPushed += row.count;
+      else if (row.push_status === 2) counts.skipped += row.count;
+      else if (row.push_status === 3) counts.pushed += row.count;
+      if (row.match_dismissed === 0 && (row.push_status === 1 || row.push_status === 3)) {
+        counts.visibleMatched += row.count;
+      }
+    }
+
+    this.setCache(cacheKey, counts, 30000);
+    return counts;
+  }
+
+  getTodayPostsCount(): number {
+    const todayStart = this.getTodayUtcStart();
+    const cacheKey = this.getCacheKey('getTodayPostsCount', [todayStart]);
+    const cached = this.getFromCache<number>(cacheKey);
+    if (cached !== null) return cached;
 
     const stmt = this.db.query(`
       SELECT COUNT(*) as count FROM posts
@@ -720,18 +782,14 @@ export class DatabaseService {
   }
 
   getTodayPushedCount(): number {
-    const cacheKey = this.getCacheKey('getTodayMatchedCount', []);
+    const todayStart = this.getTodayUtcStart();
+    const cacheKey = this.getCacheKey('getTodayMatchedCount', [todayStart]);
     const cached = this.getFromCache<number>(cacheKey);
     if (cached !== null) return cached;
 
-    // 从当天 0 点（UTC）开始
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
-    const todayStart = today.toISOString().replace('T', ' ').substring(0, 19);
-
     const stmt = this.db.query(`
       SELECT COUNT(*) as count FROM posts
-      WHERE push_status IN (1, 3) AND datetime(pub_date) >= datetime(?)
+      WHERE push_status IN (1, 3) AND julianday(pub_date) >= julianday(?)
     `);
     const result = stmt.get(todayStart) as { count: number };
     const count = result?.count || 0;
@@ -740,18 +798,14 @@ export class DatabaseService {
   }
 
   getTodayMessagesCount(): number {
-    const cacheKey = this.getCacheKey('getTodayMessagesCount', []);
+    const todayStart = this.getTodayUtcStart();
+    const cacheKey = this.getCacheKey('getTodayMessagesCount', [todayStart]);
     const cached = this.getFromCache<number>(cacheKey);
     if (cached !== null) return cached;
 
-    // 从当天 0 点（UTC）开始
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
-    const todayStart = today.toISOString().replace('T', ' ').substring(0, 19);
-
     const stmt = this.db.query(`
       SELECT COUNT(*) as count FROM posts
-      WHERE push_status = 3 AND datetime(push_date) >= datetime(?)
+      WHERE push_status = 3 AND julianday(push_date) >= julianday(?)
     `);
     const result = stmt.get(todayStart) as { count: number };
     const count = result?.count || 0;
@@ -766,7 +820,7 @@ export class DatabaseService {
     
     const stmt = this.db.query(`
       SELECT COUNT(*) as count FROM posts 
-      WHERE DATE(pub_date) BETWEEN ? AND ?
+      WHERE julianday(pub_date) >= julianday(?) AND julianday(pub_date) < julianday(?, '+1 day')
     `);
     const result = stmt.get(startDate, endDate) as { count: number };
     const count = result?.count || 0;
@@ -782,7 +836,7 @@ export class DatabaseService {
     return result?.last_update || null; // 返回最后更新时间
   }
 
-  // 获取综合统计信息
+  // 获取综合统计信息（合并状态聚合 + 索引友好时间范围查询）
   getComprehensiveStats(): {
     total_posts: number;
     visible_matched_posts: number;
@@ -794,23 +848,35 @@ export class DatabaseService {
     last_update: string | null;
   } {
     try {
-      const totalPosts = this.getPostsCount();
-      const pushedPosts = this.getPostsCountByStatus(3); // 已推送成功
-      const matchedNotPushed = this.getPostsCountByStatus(1); // 已匹配但未推送
-      const totalSubscriptions = this.getSubscriptionsCount();
-      const todayPushed = this.getTodayMessagesCount();
-      const todayPosts = this.getTodayPostsCount();
-      const lastUpdate = this.getLastUpdateTime();
+      const todayStart = this.getTodayUtcStart();
+      const postStatsKey = this.getCacheKey('getComprehensivePostStats', [todayStart]);
+      let postStats = this.getFromCache<{
+        total_posts: number;
+        visible_matched_posts: number;
+        pushed_posts: number;
+        matched_not_pushed: number;
+        today_pushed: number;
+        today_posts: number;
+        last_update: string | null;
+      }>(postStatsKey);
+
+      if (postStats === null) {
+        const statusCounts = this.getPostStatusCounts();
+        postStats = {
+          total_posts: statusCounts.total,
+          visible_matched_posts: statusCounts.visibleMatched,
+          pushed_posts: statusCounts.pushed,
+          matched_not_pushed: statusCounts.matchedNotPushed,
+          today_pushed: this.getTodayMessagesCount(),
+          today_posts: this.getTodayPostsCount(),
+          last_update: this.getLastUpdateTime(),
+        };
+        this.setCache(postStatsKey, postStats, 30000);
+      }
 
       return {
-        total_posts: totalPosts,
-        visible_matched_posts: this.getVisibleMatchedPostsCount(),
-        pushed_posts: pushedPosts,
-        matched_not_pushed: matchedNotPushed,
-        total_subscriptions: totalSubscriptions,
-        today_pushed: todayPushed,
-        today_posts: todayPosts,
-        last_update: lastUpdate
+        ...postStats,
+        total_subscriptions: this.getSubscriptionsCount(),
       };
     } catch (error) {
       logger.error('获取综合统计信息失败:', error);
@@ -836,20 +902,20 @@ export class DatabaseService {
     const cached = this.getFromCache<Array<{ hour: number; count: number }>>(cacheKey);
     if (cached !== null) return cached;
 
-    // hours_ago: 0=最近1小时, 23=24小时前
+    // hours_ago: 0=最近1小时, 23=24小时前（使用 julianday(pub_date) 命中索引）
     const rows = this.db.query(`
       SELECT
-        CAST((julianday('now') - julianday(datetime(pub_date))) * 24 AS INTEGER) AS hours_ago,
+        CAST((julianday('now') - julianday(pub_date)) * 24 AS INTEGER) AS hours_ago,
         COUNT(*) AS count
       FROM posts
-      WHERE datetime(pub_date) >= datetime('now', '-24 hours')
+      WHERE julianday(pub_date) >= julianday('now', '-24 hours')
       GROUP BY hours_ago
     `).all() as Array<{ hours_ago: number; count: number }>;
 
     const countByHoursAgo = new Map<number, number>();
     rows.forEach((r) => {
       const h = Math.max(0, Math.min(23, r.hours_ago));
-      countByHoursAgo.set(h, r.count);
+      countByHoursAgo.set(h, (countByHoursAgo.get(h) || 0) + r.count);
     });
 
     // 转为时间顺序：index 0 = 24h 前，index 23 = 1h 前
@@ -875,20 +941,18 @@ export class DatabaseService {
 
     if (days === -1) {
       // 仅今日：从当天 0 点（UTC）开始
-      const today = new Date();
-      today.setUTCHours(0, 0, 0, 0);
-      const todayStart = today.toISOString().replace('T', ' ').substring(0, 19);
+      const todayStart = this.getTodayUtcStart();
 
       rows = this.db.query(`
-        SELECT CAST(strftime('%H', datetime(pub_date)) AS INTEGER) AS hour, COUNT(*) AS count
+        SELECT CAST(strftime('%H', pub_date) AS INTEGER) AS hour, COUNT(*) AS count
         FROM posts
-        WHERE datetime(pub_date) >= datetime(?)
+        WHERE julianday(pub_date) >= julianday(?)
         GROUP BY hour
         ORDER BY hour
       `).all(todayStart) as Array<{ hour: number; count: number }>;
     } else if (days === 0) {
       rows = this.db.query(`
-        SELECT CAST(strftime('%H', datetime(pub_date)) AS INTEGER) AS hour, COUNT(*) AS count
+        SELECT CAST(strftime('%H', pub_date) AS INTEGER) AS hour, COUNT(*) AS count
         FROM posts
         GROUP BY hour
         ORDER BY hour
@@ -898,12 +962,12 @@ export class DatabaseService {
       const startDate = new Date();
       startDate.setUTCDate(startDate.getUTCDate() - days);
       startDate.setUTCHours(0, 0, 0, 0);
-      const startTime = startDate.toISOString().replace('T', ' ').substring(0, 19);
+      const startTime = startDate.toISOString();
 
       rows = this.db.query(`
-        SELECT CAST(strftime('%H', datetime(pub_date)) AS INTEGER) AS hour, COUNT(*) AS count
+        SELECT CAST(strftime('%H', pub_date) AS INTEGER) AS hour, COUNT(*) AS count
         FROM posts
-        WHERE datetime(pub_date) >= datetime(?)
+        WHERE julianday(pub_date) >= julianday(?)
         GROUP BY hour
         ORDER BY hour
       `).all(startTime) as Array<{ hour: number; count: number }>;
@@ -934,14 +998,12 @@ export class DatabaseService {
 
     if (days === -1) {
       // 仅今日：从当天 0 点（UTC）开始
-      const today = new Date();
-      today.setUTCHours(0, 0, 0, 0);
-      const todayStart = today.toISOString().replace('T', ' ').substring(0, 19);
+      const todayStart = this.getTodayUtcStart();
 
       result = this.db.query(`
         SELECT category, COUNT(*) AS count
         FROM posts
-        WHERE datetime(pub_date) >= datetime(?)
+        WHERE julianday(pub_date) >= julianday(?)
         GROUP BY category
         ORDER BY count DESC
       `).all(todayStart) as Array<{ category: string; count: number }>;
@@ -957,12 +1019,12 @@ export class DatabaseService {
       const startDate = new Date();
       startDate.setUTCDate(startDate.getUTCDate() - days);
       startDate.setUTCHours(0, 0, 0, 0);
-      const startTime = startDate.toISOString().replace('T', ' ').substring(0, 19);
+      const startTime = startDate.toISOString();
 
       result = this.db.query(`
         SELECT category, COUNT(*) AS count
         FROM posts
-        WHERE datetime(pub_date) >= datetime(?)
+        WHERE julianday(pub_date) >= julianday(?)
         GROUP BY category
         ORDER BY count DESC
       `).all(startTime) as Array<{ category: string; count: number }>;

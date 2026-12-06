@@ -16,14 +16,127 @@ export interface MatchResult {
   };
 }
 
+interface CompiledKeyword {
+  raw: string;
+  lower: string;
+  regex: RegExp | null;
+}
+
+interface CompiledRuleBody {
+  hasCriteria: boolean;
+  keywords: CompiledKeyword[];
+  hasCreatorFilter: boolean;
+  creatorLower: string | null;
+  hasCategoryFilter: boolean;
+  categories: Set<string> | null;
+  excludedWords: string[];
+}
+
+interface CompiledSubscription {
+  subscription: KeywordSub;
+  rule: CompiledRuleBody;
+}
+
+interface PreprocessedPost extends Post {
+  titleLower: string;
+  memoLower: string;
+  creatorLower: string;
+  creatorTrimmed: string;
+  categoryLower: string;
+  categoryTrimmed: string;
+}
+
 export class MatcherService {
   private static retryCursors = new WeakMap<DatabaseService, number>();
   private static regexCache = new Map<string, RegExp | null>();
   private static readonly MAX_REGEX_CACHE = 256;
+  private static compiledRuleCache = new Map<string, CompiledRuleBody>();
+  private static readonly MAX_COMPILED_RULE_CACHE = 512;
   constructor(
     private dbService: DatabaseService,
     private telegramService: TelegramPushService | null = null
   ) {}
+
+  private static subscriptionSignature(sub: KeywordSub): string {
+    return `${sub.keyword1 ?? ''}\0${sub.keyword2 ?? ''}\0${sub.keyword3 ?? ''}\0${sub.creator ?? ''}\0${sub.category ?? ''}\0${sub.exclude_keywords ?? ''}`;
+  }
+
+  private compileSubscriptionRule(sub: KeywordSub): CompiledRuleBody {
+    const signature = MatcherService.subscriptionSignature(sub);
+    const cached = MatcherService.compiledRuleCache.get(signature);
+    if (cached) {
+      return cached;
+    }
+
+    const rawKeywords = [sub.keyword1, sub.keyword2, sub.keyword3]
+      .filter((k): k is string => Boolean(k && k.trim().length > 0));
+
+    const keywords: CompiledKeyword[] = rawKeywords.map(raw => {
+      const regexInfo = this.isRegexKeyword(raw);
+      let regex: RegExp | null = null;
+      if (regexInfo.isRegex && regexInfo.pattern) {
+        regex = this.getCompiledRegex(regexInfo.pattern, regexInfo.flags ?? 'i');
+      }
+      return { raw, lower: raw.toLowerCase(), regex };
+    });
+
+    const hasCreatorFilter = Boolean(sub.creator);
+    const creatorLower = sub.creator && sub.creator.trim().length > 0
+      ? sub.creator.toLowerCase().trim()
+      : null;
+
+    const hasCategoryFilter = Boolean(sub.category);
+    const categories = sub.category && sub.category.trim().length > 0
+      ? new Set(sub.category.toLowerCase().split(',').map(value => value.trim()).filter(Boolean))
+      : null;
+
+    const excludedWords = sub.exclude_keywords
+      ? sub.exclude_keywords.split(/[,，\n]+/).map(word => word.trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    const rule: CompiledRuleBody = {
+      hasCriteria: keywords.length > 0 || hasCreatorFilter || hasCategoryFilter,
+      keywords,
+      hasCreatorFilter,
+      creatorLower,
+      hasCategoryFilter,
+      categories,
+      excludedWords,
+    };
+
+    if (MatcherService.compiledRuleCache.size >= MatcherService.MAX_COMPILED_RULE_CACHE) {
+      const oldest = MatcherService.compiledRuleCache.keys().next().value;
+      if (oldest !== undefined) MatcherService.compiledRuleCache.delete(oldest);
+    }
+    MatcherService.compiledRuleCache.set(signature, rule);
+    return rule;
+  }
+
+  private compileActiveSubscriptions(subscriptions: KeywordSub[]): CompiledSubscription[] {
+    const compiled: CompiledSubscription[] = [];
+    for (const subscription of subscriptions) {
+      if (subscription.enabled === 0) continue;
+      compiled.push({
+        subscription,
+        rule: this.compileSubscriptionRule(subscription),
+      });
+    }
+    return compiled;
+  }
+
+  private preprocessPost(post: Post): PreprocessedPost {
+    const creatorLower = post.creator.toLowerCase();
+    const categoryLower = post.category.toLowerCase();
+    return {
+      ...post,
+      titleLower: post.title.toLowerCase(),
+      memoLower: post.memo.toLowerCase(),
+      creatorLower,
+      creatorTrimmed: creatorLower.trim(),
+      categoryLower,
+      categoryTrimmed: categoryLower.trim(),
+    };
+  }
 
   /**
    * 检查文章是否匹配任何订阅
@@ -36,27 +149,22 @@ export class MatcherService {
       return [];
     }
 
-    return this.checkPostMatchesWithData(post, subscriptions, config);
+    return this.checkPostMatchesWithCompiled(post, this.compileActiveSubscriptions(subscriptions), config);
   }
 
   /**
-   * 检查文章是否匹配任何订阅 - 带缓存数据版本
+   * 检查文章是否匹配任何订阅 - 预编译规则版本
    */
-  private checkPostMatchesWithData(post: Post, subscriptions: KeywordSub[], config: BaseConfig): MatchResult[] {
+  private checkPostMatchesWithCompiled(post: Post, compiledSubscriptions: CompiledSubscription[], config: BaseConfig): MatchResult[] {
+    if (compiledSubscriptions.length === 0) {
+      return [];
+    }
+
     const results: MatchResult[] = [];
+    const preprocessedPost = this.preprocessPost(post);
 
-    // 预处理文章内容以提高匹配性能
-    const preprocessedPost = {
-      ...post,
-      titleLower: post.title.toLowerCase(),
-      memoLower: post.memo.toLowerCase(),
-      creatorLower: post.creator.toLowerCase(),
-      categoryLower: post.category.toLowerCase()
-    };
-
-    for (const sub of subscriptions) {
-      if (sub.enabled === 0) continue;
-      const matchResult = this.matchPostWithSubscription(preprocessedPost, sub, config);
+    for (const compiled of compiledSubscriptions) {
+      const matchResult = this.matchPostWithCompiledSubscription(preprocessedPost, compiled, config);
       if (matchResult.matched) {
         results.push(matchResult);
       }
@@ -117,98 +225,56 @@ export class MatcherService {
   }
 
   /**
-   * 执行匹配检查（字符串或正则）
+   * 使用预编译关键词规则执行匹配检查（字符串或正则）
    */
-  private performMatch(text: string, keyword: string, textLower?: string): boolean {
-    const regexInfo = this.isRegexKeyword(keyword);
-
-    if (regexInfo.isRegex && regexInfo.pattern) {
-      const flags = regexInfo.flags ?? 'i'; // 默认不区分大小写
-      const regex = this.getCompiledRegex(regexInfo.pattern, flags);
-      if (regex) {
-        return regex.test(text);
-      }
-      return (textLower ?? text.toLowerCase()).includes(keyword.toLowerCase());
+  private performCompiledMatch(text: string, keyword: CompiledKeyword, textLower: string): boolean {
+    if (keyword.regex) {
+      return keyword.regex.test(text);
     }
-    // 标准字符串匹配
-    return (textLower ?? text.toLowerCase()).includes(keyword.toLowerCase());
+    return textLower.includes(keyword.lower);
   }
 
   /**
-   * 匹配单个文章与单个订阅
+   * 匹配单个文章与单个预编译订阅
    */
-  private matchPostWithSubscription(post: Post & {
-    titleLower?: string;
-    memoLower?: string;
-    creatorLower?: string;
-    categoryLower?: string;
-  }, subscription: KeywordSub, config: BaseConfig): MatchResult {
-    const keywords = [subscription.keyword1, subscription.keyword2, subscription.keyword3]
-      .filter(k => k && k.trim().length > 0);
+  private matchPostWithCompiledSubscription(
+    post: PreprocessedPost,
+    compiled: CompiledSubscription,
+    config: BaseConfig
+  ): MatchResult {
+    const { subscription, rule } = compiled;
+    const emptyResult = (): MatchResult => ({
+      matched: false,
+      matchedKeywords: [],
+      matchType: 'title',
+      matchDetails: {
+        titleMatches: [],
+        contentMatches: [],
+        authorMatches: [],
+        categoryMatches: []
+      }
+    });
 
-    if (keywords.length === 0 && !subscription.creator && !subscription.category) {
-      return {
-        matched: false,
-        matchedKeywords: [],
-        matchType: 'title',
-        matchDetails: {
-          titleMatches: [],
-          contentMatches: [],
-          authorMatches: [],
-          categoryMatches: []
-        }
-      };
+    if (!rule.hasCriteria) {
+      return emptyResult();
     }
 
-    // Preserve original case for explicitly case-sensitive regular expressions.
-    const titleText = post.title;
-    const contentText = post.memo;
-    const creatorText = post.creatorLower || post.creator.toLowerCase();
-    const categoryText = post.categoryLower || post.category.toLowerCase();
-
     // 检查作者精确匹配过滤（如果指定了creator，必须精确匹配）
-    if (subscription.creator && subscription.creator.trim().length > 0) {
-      const targetCreator = subscription.creator.toLowerCase().trim();
-      if (creatorText.trim() !== targetCreator) {
-        return {
-          matched: false,
-          matchedKeywords: [],
-          matchType: 'title',
-          matchDetails: {
-            titleMatches: [],
-            contentMatches: [],
-            authorMatches: [],
-            categoryMatches: []
-          }
-        };
-      }
+    if (rule.creatorLower !== null && post.creatorTrimmed !== rule.creatorLower) {
+      return emptyResult();
     }
 
     // 检查分类精确匹配过滤（如果指定了category，必须精确匹配）
-    if (subscription.category && subscription.category.trim().length > 0) {
-      const targetCategories = subscription.category.toLowerCase().split(',').map(value => value.trim()).filter(Boolean);
-      if (!targetCategories.includes(categoryText.trim())) {
-        return {
-          matched: false,
-          matchedKeywords: [],
-          matchType: 'title',
-          matchDetails: {
-            titleMatches: [],
-            contentMatches: [],
-            authorMatches: [],
-            categoryMatches: []
-          }
-        };
-      }
+    if (rule.categories !== null && !rule.categories.has(post.categoryTrimmed)) {
+      return emptyResult();
     }
 
-    const titleLower = post.titleLower ?? post.title.toLowerCase();
-    const memoLower = post.memoLower ?? post.memo.toLowerCase();
-    const excluded = (subscription.exclude_keywords || '').split(/[,，\n]+/).map(word => word.trim().toLowerCase()).filter(Boolean);
-    if (excluded.some(word => titleLower.includes(word) || memoLower.includes(word))) {
-      return { matched: false, matchedKeywords: [], matchType: 'title', matchDetails: {
-        titleMatches: [], contentMatches: [], authorMatches: [], categoryMatches: [],
-      } };
+    if (rule.excludedWords.length > 0) {
+      for (const word of rule.excludedWords) {
+        if (post.titleLower.includes(word) || post.memoLower.includes(word)) {
+          return emptyResult();
+        }
+      }
     }
 
     // 关键词匹配（扩展到标题、内容、作者、分类）
@@ -220,53 +286,46 @@ export class MatcherService {
     };
 
     const matchedKeywords: string[] = [];
-    let totalMatchedKeywords = 0;
+    const keywords = rule.keywords;
+    const onlyTitle = Boolean(config.only_title);
 
     for (const keyword of keywords) {
-      if (!keyword) continue;
-
       let keywordMatched = false;
 
-      // 检查标题匹配
-      if (this.performMatch(titleText, keyword, titleLower)) {
-        matchDetails.titleMatches.push(keyword);
+      // 检查标题匹配（保留原始大小写以支持区分大小写的正则）
+      if (this.performCompiledMatch(post.title, keyword, post.titleLower)) {
+        matchDetails.titleMatches.push(keyword.raw);
         keywordMatched = true;
       }
 
       // 检查内容匹配（如果不是仅标题模式）
-      if (!keywordMatched && !config.only_title && this.performMatch(contentText, keyword, memoLower)) {
-        matchDetails.contentMatches.push(keyword);
+      if (!keywordMatched && !onlyTitle && this.performCompiledMatch(post.memo, keyword, post.memoLower)) {
+        matchDetails.contentMatches.push(keyword.raw);
         keywordMatched = true;
       }
 
       // 检查作者匹配（如果没有指定具体的creator过滤条件）
-      if (!keywordMatched && !config.only_title && !subscription.creator && this.performMatch(creatorText, keyword, creatorText)) {
-        matchDetails.authorMatches.push(keyword);
+      if (!keywordMatched && !onlyTitle && !rule.hasCreatorFilter && this.performCompiledMatch(post.creatorLower, keyword, post.creatorLower)) {
+        matchDetails.authorMatches.push(keyword.raw);
         keywordMatched = true;
       }
 
       // 检查分类匹配（如果没有指定具体的category过滤条件）
-      if (!keywordMatched && !config.only_title && !subscription.category && this.performMatch(categoryText, keyword, categoryText)) {
-        matchDetails.categoryMatches.push(keyword);
+      if (!keywordMatched && !onlyTitle && !rule.hasCategoryFilter && this.performCompiledMatch(post.categoryLower, keyword, post.categoryLower)) {
+        matchDetails.categoryMatches.push(keyword.raw);
         keywordMatched = true;
       }
 
-      if (keywordMatched) {
-        matchedKeywords.push(keyword);
-        totalMatchedKeywords++;
+      if (!keywordMatched) {
+        return {
+          matched: false,
+          matchedKeywords: [],
+          matchType: 'title',
+          matchDetails
+        };
       }
-    }
 
-    // 判断是否匹配（所有关键词都必须匹配）
-    const matched = totalMatchedKeywords === keywords.length;
-
-    if (!matched) {
-      return {
-        matched: false,
-        matchedKeywords: [],
-        matchType: 'title',
-        matchDetails
-      };
+      matchedKeywords.push(keyword.raw);
     }
 
     // 确定匹配类型
@@ -314,8 +373,8 @@ export class MatcherService {
 
     const result: PushResult = { pushed: 0, failed: 0, skipped: 0 };
 
-    const activeSubscriptions = subscriptions.filter(sub => sub.enabled !== 0);
-    if (activeSubscriptions.length === 0) {
+    const compiledActive = this.compileActiveSubscriptions(subscriptions);
+    if (compiledActive.length === 0) {
       const batchUpdates = unpushedPosts.filter(post => post.push_status === 0).map(post => ({
         postId: post.post_id,
         pushStatus: 2
@@ -333,16 +392,21 @@ export class MatcherService {
       return result;
     }
 
+    const pausedSubIds = new Set<number>();
+    for (const sub of subscriptions) {
+      if (sub.enabled === 0 && sub.id !== undefined) pausedSubIds.add(sub.id);
+    }
+
     const matchedUpdates: Array<{ postId: number; pushStatus: number; subId?: number }> = [];
     const unmatchedUpdates: Array<{ postId: number; pushStatus: number }> = [];
     const matchedPostsForPush: Array<{ post: Post; subscription: KeywordSub }> = [];
 
-    // 第一步：比对所有帖子和订阅，确定匹配状态
+    // 第一步：比对所有帖子和订阅，确定匹配状态（复用预编译规则）
     for (const post of unpushedPosts) {
       try {
         // Pausing a subscription retains its queued notifications for resume.
-        if (post.push_status === 1 && subscriptions.some(sub => sub.id === post.sub_id && sub.enabled === 0)) continue;
-        const matches = this.checkPostMatchesWithData(post, activeSubscriptions, config);
+        if (post.push_status === 1 && post.sub_id !== undefined && pausedSubIds.has(post.sub_id)) continue;
+        const matches = this.checkPostMatchesWithCompiled(post, compiledActive, config);
         
         if (matches.length === 0) {
           unmatchedUpdates.push({ postId: post.post_id, pushStatus: 2 });
@@ -422,19 +486,15 @@ export class MatcherService {
     totalSubscriptions: number;
   } {
     try {
-      const totalPosts = this.dbService.getPostsCount();
-      const pendingPosts = this.dbService.getPostsCountByStatus(0); // 待处理
-      const matchedNotPushed = this.dbService.getPostsCountByStatus(1); // 已匹配但未推送
-      const skippedPosts = this.dbService.getPostsCountByStatus(2); // 无需推送
-      const pushedPosts = this.dbService.getPostsCountByStatus(3); // 已推送成功
+      const counts = this.dbService.getPostStatusCounts();
       const totalSubscriptions = this.dbService.getSubscriptionsCount();
 
       return {
-        totalPosts,
-        pendingPosts,
-        matchedNotPushed,
-        skippedPosts,
-        pushedPosts,
+        totalPosts: counts.total,
+        pendingPosts: counts.pending,
+        matchedNotPushed: counts.matchedNotPushed,
+        skippedPosts: counts.skipped,
+        pushedPosts: counts.pushed,
         totalSubscriptions
       };
     } catch (error) {

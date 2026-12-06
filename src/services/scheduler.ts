@@ -57,21 +57,21 @@ export class SchedulerService {
         }, delay);
     }
 
-    private executeRSSTask(): Promise<TaskResult> {
+    private executeRSSTask(force = false): Promise<TaskResult> {
         // Manual sync and timers share one promise, including the push phase.
         if (this.inFlight) return this.inFlight;
-        this.inFlight = this.runOnce().finally(() => { this.inFlight = undefined; });
+        this.inFlight = this.runOnce(force).finally(() => { this.inFlight = undefined; });
         return this.inFlight;
     }
 
-    private async runOnce(): Promise<TaskResult> {
+    private async runOnce(force = false): Promise<TaskResult> {
         this.lastRunAt = new Date().toISOString();
         const config = this.dbService.getBaseConfig();
         if (!config) return { success: false, message: '请先初始化系统' };
         let rss: RSSProcessResult = { new: 0, updated: 0, skipped: 0 };
         let rssError: string | null = null;
         try {
-            rss = await new RSSService(this.dbService).processNewRSSData();
+            rss = await new RSSService(this.dbService).processNewRSSData(force ? { force: true } : undefined);
         } catch (error) {
             rssError = error instanceof Error ? error.message : String(error);
         }
@@ -100,7 +100,7 @@ export class SchedulerService {
     }
 
     manualRSSTask(): Promise<TaskResult> {
-        return this.executeRSSTask();
+        return this.executeRSSTask(true);
     }
 
     getStatus() {

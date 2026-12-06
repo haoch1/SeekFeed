@@ -7,11 +7,52 @@ import { logger } from '../utils/logger';
 export const sessionManagementId = (sessionId: string): string => createHash('sha256').update('seekfeed-device:' + sessionId).digest('hex');
 
 export class SessionService {
+  static readonly TOUCH_THROTTLE_MS = 120_000; // 最多每120秒刷新一次数据库 last_accessed_at
+  private static readonly MAX_TOUCH_CACHE_ENTRIES = 1024;
+  private static readonly touchCaches = new WeakMap<DatabaseService, Map<string, number>>();
   private readonly SESSION_EXPIRY_HOURS = 24 * 7; // 7天过期
   private readonly MAX_SESSIONS_PER_USER = 5; // 每个用户最多5个活跃session
   
   constructor(private dbService: DatabaseService) {
     // session表现在通过数据库迁移创建，不需要在这里初始化
+  }
+
+  private getTouchCache(): Map<string, number> {
+    let cache = SessionService.touchCaches.get(this.dbService);
+    if (!cache) {
+      cache = new Map();
+      SessionService.touchCaches.set(this.dbService, cache);
+    }
+    return cache;
+  }
+
+  private recordTouch(sessionId: string, nowMs: number): void {
+    const cache = this.getTouchCache();
+    if (cache.size >= SessionService.MAX_TOUCH_CACHE_ENTRIES && !cache.has(sessionId)) {
+      for (const [id, touchedAt] of cache) {
+        if (nowMs - touchedAt >= SessionService.TOUCH_THROTTLE_MS) {
+          cache.delete(id);
+        }
+      }
+      if (cache.size >= SessionService.MAX_TOUCH_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+    }
+    cache.set(sessionId, nowMs);
+  }
+
+  /**
+   * 清理内存中的 session 活跃写入节流缓存（在批量清空/注销会话时调用）
+   */
+  static clearTouchCache(dbService: DatabaseService, sessionId?: string): void {
+    const cache = SessionService.touchCaches.get(dbService);
+    if (!cache) return;
+    if (sessionId !== undefined) {
+      cache.delete(sessionId);
+    } else {
+      cache.clear();
+    }
   }
 
   /**
@@ -75,6 +116,8 @@ export class SessionService {
         now, expiresAt, ipAddress, userAgent
       );
 
+      this.recordTouch(sessionId, Date.now());
+
       logger.debug(`创建新session: ${sessionId} for user: ${username}`);
       return sessionData;
     } catch (error) {
@@ -101,6 +144,7 @@ export class SessionService {
       const row = stmt.get(sessionId) as any;
       
       if (!row) {
+        this.getTouchCache().delete(sessionId);
         return { valid: false, message: 'Session不存在或已过期' };
       }
 
@@ -110,15 +154,17 @@ export class SessionService {
         // 可以选择是否严格检查IP，这里仅记录警告
       }
 
-      // 更新最后访问时间
-      this.updateLastAccessed(sessionId);
+      // 节流更新最后访问时间（每120秒最多写库一次）
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      this.updateLastAccessed(sessionId, nowMs, nowIso);
 
       const sessionData: SessionData = {
         sessionId: row.session_id,
         userId: row.user_id,
         username: row.username,
         createdAt: row.created_at,
-        lastAccessedAt: new Date().toISOString(), // 使用当前时间
+        lastAccessedAt: nowIso, // 使用当前时间
         expiresAt: row.expires_at,
         ipAddress: row.ip_address,
         userAgent: row.user_agent
@@ -132,16 +178,23 @@ export class SessionService {
   }
 
   /**
-   * 更新session的最后访问时间
+   * 更新session的最后访问时间（带120秒内存节流，避免每次读请求触发 SQLite 写入）
    */
-  private updateLastAccessed(sessionId: string): void {
+  private updateLastAccessed(sessionId: string, nowMs = Date.now(), nowIso = new Date(nowMs).toISOString()): void {
+    const cache = this.getTouchCache();
+    const lastTouched = cache.get(sessionId);
+    if (lastTouched !== undefined && nowMs - lastTouched < SessionService.TOUCH_THROTTLE_MS) {
+      return;
+    }
+
     try {
       const stmt = this.dbService.db.prepare(`
         UPDATE sessions 
-        SET last_accessed_at = datetime('now') 
+        SET last_accessed_at = ? 
         WHERE session_id = ?
       `);
-      stmt.run(sessionId);
+      stmt.run(nowIso, sessionId);
+      this.recordTouch(sessionId, nowMs);
     } catch (error) {
       logger.error('更新session访问时间失败:', error);
     }
@@ -158,18 +211,21 @@ export class SessionService {
       }
 
       const newExpiresAt = this.calculateExpiryDate();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       
       const stmt = this.dbService.db.prepare(`
         UPDATE sessions 
-        SET expires_at = ?, last_accessed_at = datetime('now')
+        SET expires_at = ?, last_accessed_at = ?
         WHERE session_id = ?
       `);
       
-      stmt.run(newExpiresAt, sessionId);
+      stmt.run(newExpiresAt, nowIso, sessionId);
+      this.recordTouch(sessionId, nowMs);
 
       // 返回更新后的session数据
       verification.sessionData.expiresAt = newExpiresAt;
-      verification.sessionData.lastAccessedAt = new Date().toISOString();
+      verification.sessionData.lastAccessedAt = nowIso;
 
       logger.debug(`刷新session: ${sessionId}`);
       return verification;
@@ -184,6 +240,7 @@ export class SessionService {
    */
   destroySession(sessionId: string): boolean {
     try {
+      this.getTouchCache().delete(sessionId);
       const stmt = this.dbService.db.prepare(`
         DELETE FROM sessions WHERE session_id = ?
       `);
@@ -208,11 +265,15 @@ export class SessionService {
   destroyAllUserSessions(userId: number): number {
     try {
       const stmt = this.dbService.db.prepare(`
-        DELETE FROM sessions WHERE user_id = ?
+        DELETE FROM sessions WHERE user_id = ? RETURNING session_id
       `);
       
-      const result = stmt.run(userId);
-      const destroyedCount = result.changes;
+      const deleted = stmt.all(userId) as Array<{ session_id: string }>;
+      const cache = this.getTouchCache();
+      for (const row of deleted) {
+        cache.delete(row.session_id);
+      }
+      const destroyedCount = deleted.length;
       
       logger.debug(`销毁用户 ${userId} 的 ${destroyedCount} 个session`);
       return destroyedCount;
@@ -228,16 +289,21 @@ export class SessionService {
   cleanupExpiredSessions(userId?: number): number {
     try {
       let sql = `DELETE FROM sessions WHERE julianday(expires_at) <= julianday('now')`;
-      let params: any[] = [];
+      const params: any[] = [];
       
       if (userId) {
         sql += ` AND user_id = ?`;
         params.push(userId);
       }
+      sql += ` RETURNING session_id`;
       
       const stmt = this.dbService.db.prepare(sql);
-      const result = stmt.run(...params);
-      const cleanedCount = result.changes;
+      const deleted = stmt.all(...params) as Array<{ session_id: string }>;
+      const cache = this.getTouchCache();
+      for (const row of deleted) {
+        cache.delete(row.session_id);
+      }
+      const cleanedCount = deleted.length;
       
       if (cleanedCount > 0) {
         logger.debug(`清理了 ${cleanedCount} 个过期session`);
@@ -271,12 +337,17 @@ export class SessionService {
             SELECT session_id FROM sessions WHERE user_id = ?
             ORDER BY julianday(last_accessed_at) ASC, rowid ASC LIMIT ?
           )
+          RETURNING session_id
         `);
         
         const toDelete = count - this.MAX_SESSIONS_PER_USER + 1;
-        const result = deleteStmt.run(userId, toDelete);
+        const deleted = deleteStmt.all(userId, toDelete) as Array<{ session_id: string }>;
+        const cache = this.getTouchCache();
+        for (const row of deleted) {
+          cache.delete(row.session_id);
+        }
         
-        logger.debug(`用户 ${userId} session数量超限，删除了 ${result.changes} 个旧session`);
+        logger.debug(`用户 ${userId} session数量超限，删除了 ${deleted.length} 个旧session`);
       }
     } catch (error) {
       logger.error('限制用户session数量失败:', error);
@@ -321,17 +392,15 @@ export class SessionService {
     expiredSessions: number; 
   } {
     try {
-      const totalStmt = this.dbService.db.prepare(`
-        SELECT COUNT(*) as count FROM sessions
-      `);
-      const { count: totalSessions } = totalStmt.get() as { count: number };
+      const row = this.dbService.db.prepare(`
+        SELECT
+          COUNT(*) AS totalSessions,
+          COALESCE(SUM(CASE WHEN julianday(expires_at) > julianday('now') THEN 1 ELSE 0 END), 0) AS activeSessions
+        FROM sessions
+      `).get() as { totalSessions: number; activeSessions: number };
 
-      const activeStmt = this.dbService.db.prepare(`
-        SELECT COUNT(*) as count FROM sessions 
-        WHERE julianday(expires_at) > julianday('now')
-      `);
-      const { count: activeSessions } = activeStmt.get() as { count: number };
-
+      const totalSessions = row?.totalSessions || 0;
+      const activeSessions = row?.activeSessions || 0;
       const expiredSessions = totalSessions - activeSessions;
 
       return { totalSessions, activeSessions, expiredSessions };

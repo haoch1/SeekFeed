@@ -35,14 +35,14 @@ export const createDatabaseConnection = (): Database => {
 
   const db = new Database(config.path, config.options);
 
-  // 启用 WAL 模式以提高并发性能
+  // 启用 WAL 模式与高性能 PRAGMA 调优
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');
-  db.exec('PRAGMA cache_size = -16384');
+  db.exec('PRAGMA temp_store = MEMORY');
+  db.exec('PRAGMA mmap_size = 268435456');
+  db.exec('PRAGMA cache_size = -64000');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA foreign_keys = ON');
-  db.exec('PRAGMA temp_store = MEMORY');
-  db.exec('PRAGMA mmap_size = 33554432');
 
   return db;
 };

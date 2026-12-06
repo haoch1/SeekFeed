@@ -1,12 +1,11 @@
 import { getClientInfo } from '../utils/clientInfo';
 import { z } from 'zod';
-import * as bcrypt from 'bcryptjs';
 import { Hono } from 'hono'
 import { AuthService } from '../services/auth'
 import { DatabaseService } from '../services/database'
 import type { SessionData } from '../types'
 import { requireSession } from '../middleware/session';
-import { sessionManagementId } from '../services/session';
+import { SessionService, sessionManagementId } from '../services/session';
 import { bodyLimit } from 'hono/body-limit';
 import { isAccountAvatar } from '../utils/avatar';
 
@@ -346,15 +345,17 @@ authRoutes.put('/account', async c => {
     const parsed = accountSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ success: false, message: '用户名需为 3–50 个字符，新密码需为 8–50 个字符。' }, 400);
     const db = c.get('dbService');
+    const authService = c.get('authService');
     const config = db.getBaseConfig();
-    if (!config || !await bcrypt.compare(parsed.data.currentPassword, config.password)) {
+    if (!config || !await authService.verifyPassword(parsed.data.currentPassword, config.password)) {
         return c.json({ success: false, message: '当前密码不正确。' }, 400);
     }
-    const password = parsed.data.newPassword ? await bcrypt.hash(parsed.data.newPassword, 12) : config.password;
+    const password = parsed.data.newPassword ? await authService.hashPassword(parsed.data.newPassword) : config.password;
     db.db.transaction(() => {
         db.updateBaseConfig({ username: parsed.data.username, password });
         db.db.query('DELETE FROM sessions').run();
     })();
+    SessionService.clearTouchCache(db);
     return c.json({ success: true, message: '账号信息已保存，请重新登录。' });
 });
 
